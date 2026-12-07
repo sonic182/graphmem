@@ -250,6 +250,10 @@ fn outlines_every_supported_language_with_nesting_and_ranges() {
                 // A one-line body is not part of the signature; a default stays.
                 "58-58\tfunction limit_of\tdef limit_of(limit: Int = LIMIT) -> Int\n",
                 "60-60\tfunction row_count\tdef row_count(rows: List[Storage.Tables.Row]) -> Int\n",
+                "62-65\tfunction first_name",
+                "67-72\tfunction titles",
+                // The one-line def after a leading-pipe chain keeps its cut signature.
+                "74-74\tfunction last_of\tdef last_of(rows: List[String]) -> Optional[String]\n",
             ],
         ),
         (

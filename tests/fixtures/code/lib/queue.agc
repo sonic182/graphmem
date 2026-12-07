@@ -58,3 +58,17 @@ private
 def limit_of(limit: Int = LIMIT) -> Int = limit
 
 def row_count(rows: List[Storage.Tables.Row]) -> Int = List.size(rows)
+
+def first_name(user: User) -> Optional[String]
+  name = user&.profile&.name
+  return name
+end
+
+def titles(rows: List[String]) -> List[String]
+  rows
+    |> List.map(String.trim)
+    |> List.filter(non_empty)
+    |> List.map(String.upcase)
+end
+
+def last_of(rows: List[String]) -> Optional[String] = List.last(rows)

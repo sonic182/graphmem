@@ -5019,9 +5019,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-agentica"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8eb4b87fc991c866b2d047327e7a6c7211ba47ac41b321aaaee9c207d16530b0"
+checksum = "ee59c1265072889038b969fd420a7f69bfcdda11a61dc0811ff47ae02fe2245a"
 dependencies = [
  "cc",
  "tree-sitter-language",
