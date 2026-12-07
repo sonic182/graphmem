@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `tree-sitter-agentica` to 0.11.0. Agentica outlines now parse safe
+  navigation (`&.`) and pipe chains whose continuation lines start with `|>`,
+  so the symbols after them keep their ranges, and the code index is rebuilt
+  once.
+
 ## [0.17.0] - 2026-11-20
 
 ### Changed
