@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Model files are now downloaded by a small built-in client (`ureq` with
+  rustls on `ring`) instead of `hf-hub`, which drops about 175 crates
+  (including `tokio`, `reqwest`, `hyper`, and `aws-lc-rs`) from the build.
+  The cache layout is unchanged, so existing model caches keep working
+  offline. `HF_ENDPOINT` and `HF_TOKEN` are honored; the token is never sent
+  to a redirect target on another host.
+
+### Fixed
+
+- A model pinned to a full commit hash in `revision` is now recognized as
+  cached instead of logging "downloading model files" on every load.
+
 ### Removed
 
 - The MCP server (`gmem mcp`) and its `rmcp`, `schemars`, and `tokio`

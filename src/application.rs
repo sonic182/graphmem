@@ -1375,6 +1375,7 @@ mod tests {
                 cache_dir: root.join("models"),
                 backend: "cpu".to_owned(),
                 batch_size: None,
+                hub: Default::default(),
             },
             embedder: None,
         };
@@ -1527,6 +1528,7 @@ mod tests {
             cache_dir: std::path::PathBuf::from("unused"),
             backend: "cpu".to_owned(),
             batch_size: None,
+            hub: Default::default(),
         };
         let attempts = Cell::new(0);
         let load = || {
@@ -1615,6 +1617,7 @@ mod tests {
                 cache_dir: root.join("models"),
                 backend: "cpu".to_owned(),
                 batch_size: None,
+                hub: Default::default(),
             },
             embedder: None,
         };

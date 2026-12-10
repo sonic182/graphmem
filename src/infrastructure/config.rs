@@ -8,6 +8,7 @@ use thiserror::Error;
 
 const DEFAULT_MODEL: &str = "sentence-transformers/msmarco-MiniLM-L6-cos-v5";
 const DEFAULT_REVISION: &str = "main";
+const DEFAULT_HUB_ENDPOINT: &str = "https://huggingface.co";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingConfig {
@@ -18,6 +19,33 @@ pub struct EmbeddingConfig {
     pub backend: String,
     /// Texts per model call; `None` lets the embedder pick one for its device.
     pub batch_size: Option<usize>,
+    pub hub: HubConfig,
+}
+
+/// Where model files are downloaded from (`HF_ENDPOINT`, `HF_TOKEN`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HubConfig {
+    pub endpoint: String,
+    pub token: Option<String>,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: DEFAULT_HUB_ENDPOINT.to_owned(),
+            token: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for HubConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HubConfig")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -159,6 +187,10 @@ pub fn embedding_config(
             .or(embedding.backend)
             .unwrap_or_else(|| "auto".to_owned()),
         batch_size,
+        hub: HubConfig {
+            endpoint: env_value("HF_ENDPOINT").unwrap_or_else(|| DEFAULT_HUB_ENDPOINT.to_owned()),
+            token: env_value("HF_TOKEN"),
+        },
     })
 }
 
