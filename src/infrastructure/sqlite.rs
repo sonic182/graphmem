@@ -6,7 +6,7 @@ use std::{
 };
 
 use directories::BaseDirs;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::domain::{
@@ -98,6 +98,11 @@ impl Database {
              PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;",
         )?;
+        // Preparing the first insert into `memories` reads the FTS5 config
+        // table, so a deferred transaction holds a read snapshot before it
+        // writes; upgrading it fails at once with SQLITE_BUSY instead of
+        // waiting. Taking the write lock at BEGIN makes writers queue.
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         super::migrations::run(&mut connection, &path)?;
         Ok(Self { connection, path })
     }
@@ -190,40 +195,42 @@ impl Database {
         scopes: &[String],
         entities: &[EntityReference],
         relations: &[Relation],
-        vectors: Option<VectorSink<'_, E>>,
+        mut vectors: Option<VectorSink<'_, E>>,
     ) -> std::result::Result<Memory, E> {
-        validate_text("content", content)?;
-        validate_text("memory_type", memory_type)?;
-        validate_importance(importance)?;
-        let scopes = scopes
-            .iter()
-            .map(|scope| normalize_scope(scope))
-            .collect::<Result<Vec<_>>>()?;
-        let entities = entities
-            .iter()
-            .map(normalize_entity_reference)
-            .collect::<Result<Vec<_>>>()?;
-        let relations = relations
-            .iter()
-            .map(normalize_relation)
-            .collect::<Result<Vec<_>>>()?;
-        let timestamp = now_millis()?;
-        let transaction = self.connection.transaction().map_err(StorageError::from)?;
-        let stored = insert_memory_graph(
-            &transaction,
+        let new = NormalizedMemory::new(&NewMemory {
             content,
             memory_type,
             importance,
-            &scopes,
-            &entities,
-            &relations,
-            timestamp,
-        )?;
-        if let Some(sink) = vectors {
-            store_new_vectors(&transaction, &stored, sink)?;
-        }
+            scopes,
+            entities,
+            relations,
+        })?;
+        let timestamp = now_millis()?;
+        let transaction = self.connection.transaction().map_err(StorageError::from)?;
+        let stored = store_memory(&transaction, &new, timestamp, vectors.as_mut())?;
         transaction.commit().map_err(StorageError::from)?;
         Ok(stored.memory)
+    }
+
+    /// Stores several memories in one transaction. Each memory commits or
+    /// fails on its own, with its vectors, so one that cannot be stored (or
+    /// embedded, through the sink) is left out and reported at its position
+    /// while the others are kept; an error from the outer call means the
+    /// transaction itself failed and nothing was stored. The sink is called
+    /// once per memory, under the write lock, like in
+    /// [`Self::remember_with_graph_and_vectors`].
+    pub fn remember_many_with_vectors<E: From<StorageError>>(
+        &mut self,
+        memories: &[NewMemory<'_>],
+        mut vectors: Option<VectorSink<'_, E>>,
+    ) -> std::result::Result<Vec<std::result::Result<Memory, E>>, E> {
+        let mut transaction = self.connection.transaction().map_err(StorageError::from)?;
+        let mut outcomes = Vec::with_capacity(memories.len());
+        for memory in memories {
+            outcomes.push(store_isolated(&mut transaction, memory, vectors.as_mut()));
+        }
+        transaction.commit().map_err(StorageError::from)?;
+        Ok(outcomes)
     }
 
     /// Whether the memory is reachable from `scopes`, using the same
@@ -1437,7 +1444,7 @@ fn normalize_relation(relation: &Relation) -> Result<NormalizedRelation> {
 }
 
 fn get_or_create_entity(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     entity: &NormalizedEntityReference,
     timestamp: i64,
 ) -> Result<Entity> {
@@ -1468,13 +1475,13 @@ fn get_or_create_entity(
 }
 
 fn get_or_create_edge(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     source_id: i64,
     relation: &NormalizedRelation,
     target_id: i64,
     timestamp: i64,
 ) -> Result<Edge> {
-    let select = |transaction: &Transaction<'_>| {
+    let select = |transaction: &Connection| {
         transaction
             .query_row(
                 "SELECT id, source_id, relation, target_id, created_at, metadata
@@ -1501,6 +1508,88 @@ fn get_or_create_edge(
     select(transaction)?.ok_or(StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
 }
 
+/// A memory to store with its scopes, entities and relations.
+pub struct NewMemory<'a> {
+    pub content: &'a str,
+    pub memory_type: &'a str,
+    pub importance: f64,
+    pub scopes: &'a [String],
+    pub entities: &'a [EntityReference],
+    pub relations: &'a [Relation],
+}
+
+struct NormalizedMemory<'a> {
+    content: &'a str,
+    memory_type: &'a str,
+    importance: f64,
+    scopes: Vec<String>,
+    entities: Vec<NormalizedEntityReference>,
+    relations: Vec<NormalizedRelation>,
+}
+
+impl<'a> NormalizedMemory<'a> {
+    fn new(memory: &NewMemory<'a>) -> Result<Self> {
+        validate_text("content", memory.content)?;
+        validate_text("memory_type", memory.memory_type)?;
+        validate_importance(memory.importance)?;
+        Ok(Self {
+            content: memory.content,
+            memory_type: memory.memory_type,
+            importance: memory.importance,
+            scopes: memory
+                .scopes
+                .iter()
+                .map(|scope| normalize_scope(scope))
+                .collect::<Result<_>>()?,
+            entities: memory
+                .entities
+                .iter()
+                .map(normalize_entity_reference)
+                .collect::<Result<_>>()?,
+            relations: memory
+                .relations
+                .iter()
+                .map(normalize_relation)
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+fn store_memory<E: From<StorageError>>(
+    connection: &Connection,
+    memory: &NormalizedMemory<'_>,
+    timestamp: i64,
+    vectors: Option<&mut VectorSink<'_, E>>,
+) -> std::result::Result<StoredMemoryGraph, E> {
+    let stored = insert_memory_graph(
+        connection,
+        memory.content,
+        memory.memory_type,
+        memory.importance,
+        &memory.scopes,
+        &memory.entities,
+        &memory.relations,
+        timestamp,
+    )?;
+    if let Some(sink) = vectors {
+        store_new_vectors(connection, &stored, sink)?;
+    }
+    Ok(stored)
+}
+
+fn store_isolated<E: From<StorageError>>(
+    transaction: &mut Transaction<'_>,
+    memory: &NewMemory<'_>,
+    vectors: Option<&mut VectorSink<'_, E>>,
+) -> std::result::Result<Memory, E> {
+    let memory = NormalizedMemory::new(memory)?;
+    let timestamp = now_millis()?;
+    let savepoint = transaction.savepoint().map_err(StorageError::from)?;
+    let stored = store_memory(&savepoint, &memory, timestamp, vectors)?;
+    savepoint.commit().map_err(StorageError::from)?;
+    Ok(stored.memory)
+}
+
 struct StoredMemoryGraph {
     memory: Memory,
     entities: Vec<Entity>,
@@ -1509,7 +1598,7 @@ struct StoredMemoryGraph {
 
 #[allow(clippy::too_many_arguments)]
 fn insert_memory_graph(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     content: &str,
     memory_type: &str,
     importance: f64,
@@ -1575,7 +1664,7 @@ fn insert_memory_graph(
 fn store_new_vectors<E: From<StorageError>>(
     connection: &Connection,
     stored: &StoredMemoryGraph,
-    sink: VectorSink<'_, E>,
+    sink: &mut VectorSink<'_, E>,
 ) -> std::result::Result<(), E> {
     let (model, revision) = (sink.model, sink.revision);
     let mut targets = vec![("memory_embeddings", "memory_id", stored.memory.id)];
@@ -1711,7 +1800,7 @@ fn write_embedding(
     Ok(())
 }
 
-fn link_memory_entity(transaction: &Transaction<'_>, memory_id: i64, entity_id: i64) -> Result<()> {
+fn link_memory_entity(transaction: &Connection, memory_id: i64, entity_id: i64) -> Result<()> {
     transaction.execute(
         "INSERT OR IGNORE INTO memory_entities (memory_id, entity_id) VALUES (?1, ?2)",
         params![memory_id, entity_id],

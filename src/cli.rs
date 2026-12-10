@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     time::{Duration, Instant},
 };
 
@@ -189,8 +189,8 @@ fn parse_entity(value: &str) -> Result<EntityReference, String> {
 
 #[derive(Args)]
 struct RememberArgs {
-    /// Memory text; omit with --json -.
-    #[arg(required_unless_present = "json")]
+    /// Memory text; omit with --json - or --jsonl.
+    #[arg(required_unless_present_any = ["json", "jsonl"])]
     content: Option<String>,
     #[arg(long = "type", default_value = DEFAULT_MEMORY_TYPE)]
     memory_type: String,
@@ -209,6 +209,16 @@ struct RememberArgs {
         conflicts_with_all = ["content", "memory_type", "importance", "scopes", "entities"]
     )]
     json: Option<String>,
+    /// Store many memories from FILE, or from stdin with `-`: one JSON object
+    /// per line in the shape --json - takes, blank lines skipped. Memories are
+    /// embedded in batches and stored in transactions of 256; one that fails is
+    /// reported with its line number and the rest are kept. Exit 1 if any failed.
+    #[arg(
+        long,
+        value_name = "FILE|-",
+        conflicts_with_all = ["content", "memory_type", "importance", "scopes", "entities", "json"]
+    )]
+    jsonl: Option<String>,
 }
 
 #[derive(Args)]
@@ -401,13 +411,109 @@ fn read_json<T: for<'de> Deserialize<'de>>(source: &str) -> Result<T, Box<dyn Er
     std::io::stdin()
         .take(MAX_JSON_BYTES + 1)
         .read_to_end(&mut input)?;
+    parse_payload(&input)
+}
+
+fn parse_payload<T: for<'de> Deserialize<'de>>(input: &[u8]) -> Result<T, Box<dyn Error>> {
     if input.len() as u64 > MAX_JSON_BYTES {
         return Err(invalid(format!(
             "JSON payload is larger than {MAX_JSON_BYTES} bytes"
         )));
     }
-    serde_json::from_slice(&input)
-        .map_err(|error| invalid(format!("invalid JSON payload: {error}")))
+    serde_json::from_slice(input).map_err(|error| invalid(format!("invalid JSON payload: {error}")))
+}
+
+type JsonlLine = (usize, Result<RememberRequest, String>);
+
+/// Reads one memory per non-blank line, keeping each line's 1-based number. A
+/// line that does not parse is kept as its error so the others still load.
+fn read_jsonl(source: &str) -> Result<Vec<JsonlLine>, Box<dyn Error>> {
+    let mut reader: Box<dyn BufRead> = if source == "-" {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        let file = std::fs::File::open(source)
+            .map_err(|error| invalid(format!("cannot read {source}: {error}")))?;
+        Box::new(BufReader::new(file))
+    };
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    let mut number = 0;
+    loop {
+        line.clear();
+        reader
+            .by_ref()
+            .take(MAX_JSON_BYTES + 1)
+            .read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            return Ok(lines);
+        }
+        number += 1;
+        if line.len() as u64 > MAX_JSON_BYTES && !line.ends_with(b"\n") {
+            let mut rest = Vec::new();
+            while !rest.ends_with(b"\n") {
+                rest.clear();
+                if reader
+                    .by_ref()
+                    .take(MAX_JSON_BYTES)
+                    .read_until(b'\n', &mut rest)?
+                    == 0
+                {
+                    break;
+                }
+            }
+        }
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let parsed = parse_payload(&line).map_err(|error| error.to_string());
+        lines.push((number, parsed));
+    }
+}
+
+/// Stores the memories of a JSONL source and reports one outcome per line:
+/// JSON lines on stdout with `--format json`, otherwise a count and the
+/// failures on stderr. Fails if any line did not store.
+fn remember_jsonl(service: &mut MemoryService, source: &str, format: Format) -> CliResult {
+    let mut numbers = Vec::new();
+    let mut requests = Vec::new();
+    let mut stored = Vec::new();
+    for (number, parsed) in read_jsonl(source)? {
+        match parsed {
+            Ok(request) => {
+                numbers.push(number);
+                requests.push(request);
+            }
+            Err(error) => stored.push((number, Err(error))),
+        }
+    }
+    let bulk = service.remember_many(&requests)?;
+    print_warnings(&bulk.warnings);
+    stored.extend(
+        numbers
+            .into_iter()
+            .zip(bulk.outcomes)
+            .map(|(number, outcome)| (number, outcome.map(|memory| memory.id))),
+    );
+    stored.sort_by_key(|(number, _)| *number);
+    let failed = stored
+        .iter()
+        .filter(|(_, outcome)| outcome.is_err())
+        .count();
+    for (number, outcome) in &stored {
+        match (format, outcome) {
+            (Format::Json, Ok(id)) => say!("{}", json!({"line": number, "id": id}))?,
+            (Format::Json, Err(error)) => say!("{}", json!({"line": number, "error": error}))?,
+            (Format::Text, Err(error)) => eprintln!("line {number}: {error}"),
+            (Format::Text, Ok(_)) => {}
+        }
+    }
+    if format == Format::Text {
+        say!("stored {}, failed {failed}", stored.len() - failed)?;
+    }
+    match failed {
+        0 => Ok(()),
+        _ => Err(format!("{failed} of {} memories were not stored", stored.len()).into()),
+    }
 }
 
 fn output<T: Serialize>(
@@ -453,6 +559,9 @@ pub fn run() -> CliResult {
     let open = || open_as(AccessSource::Cli);
     match cli.command {
         Command::Remember(args) => {
+            if let Some(source) = args.jsonl {
+                return remember_jsonl(&mut open()?, &source, format);
+            }
             let request = match args.json {
                 Some(source) => read_json(&source)?,
                 None => RememberRequest {

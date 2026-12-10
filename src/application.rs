@@ -4,7 +4,11 @@ mod health;
 mod requests;
 mod scopes;
 
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use thiserror::Error;
 
@@ -27,7 +31,7 @@ use crate::{
         ConfigError, ConfigOverrides, EmbeddingConfig, RetrievalConfig, embedding_config,
         retrieval_config,
     },
-    infrastructure::sqlite::{RecallEvent, VectorSink},
+    infrastructure::sqlite::{NewMemory, RecallEvent, VectorSink},
     infrastructure::{
         embedding::{EmbeddingError, EmbeddingModel, TokenCounter},
         embeddings::Embeddings,
@@ -70,6 +74,9 @@ pub const DEFAULT_MEMORY_TYPE: &str = "observation";
 fn default_memory_type() -> String {
     DEFAULT_MEMORY_TYPE.to_owned()
 }
+
+/// Memories stored per transaction by [`MemoryService::remember_many`].
+pub const REMEMBER_BATCH_SIZE: usize = 256;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +173,12 @@ pub struct ReembedStats {
     pub entities: usize,
     pub edges: usize,
     pub failures: Vec<String>,
+}
+
+/// What [`MemoryService::remember_many`] did, one outcome per request in order.
+pub struct BulkRemember {
+    pub outcomes: Vec<std::result::Result<Memory, String>>,
+    pub warnings: Vec<String>,
 }
 
 pub struct MemoryService {
@@ -274,6 +287,62 @@ impl MemoryService {
         Ok(MemoryWrite {
             scopes: self.database.list_memory_scopes(memory.id)?,
             memory,
+            warnings,
+        })
+    }
+
+    /// Stores many memories, [`REMEMBER_BATCH_SIZE`] per transaction, each
+    /// with its vectors or not at all. A batch embeds all its texts in one
+    /// model call before its transaction opens; a memory that cannot be stored
+    /// or embedded is reported at its position and does not stop the others.
+    /// When a transaction itself fails, every memory of its batch is reported
+    /// and none is stored. Failing to load the model fails the whole call.
+    pub fn remember_many(&mut self, requests: &[RememberRequest]) -> Result<BulkRemember> {
+        self.discard_embedding_warnings();
+        let mut outcomes: Vec<Option<std::result::Result<Memory, String>>> =
+            requests.iter().map(|_| None).collect();
+        let mut writable = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            match self.write_scopes(&request.scopes) {
+                Ok(scopes) => writable.push((index, scopes)),
+                Err(error) => outcomes[index] = Some(Err(error.to_string())),
+            }
+        }
+        let Self {
+            database,
+            embedding_config,
+            embedder,
+            ..
+        } = self;
+        let config: &EmbeddingConfig = embedding_config;
+        let embedder = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })?;
+        for batch in writable.chunks(REMEMBER_BATCH_SIZE) {
+            let drafts: Vec<NewMemory<'_>> = batch
+                .iter()
+                .map(|(index, scopes)| {
+                    let request = &requests[*index];
+                    NewMemory {
+                        content: &request.content,
+                        memory_type: &request.memory_type,
+                        importance: request.importance,
+                        scopes,
+                        entities: &request.entities,
+                        relations: &request.relations,
+                    }
+                })
+                .collect();
+            for ((index, _), outcome) in batch
+                .iter()
+                .zip(remember_batch(database, embedder, &drafts))
+            {
+                outcomes[*index] = Some(outcome);
+            }
+        }
+        let warnings = self.take_embedding_warnings();
+        Ok(BulkRemember {
+            outcomes: outcomes.into_iter().flatten().collect(),
             warnings,
         })
     }
@@ -918,7 +987,9 @@ impl MemoryService {
 /// database write lock while the model works: a first pass only records the
 /// documents the write asks for and rolls back, they are embedded, and the
 /// real pass is handed those vectors. A write that asks for none (such as a
-/// metadata-only update) finishes in the first pass.
+/// metadata-only update) finishes in the first pass. A write may ask for
+/// documents several times, as a batch of memories does; each distinct text is
+/// embedded once.
 ///
 /// The price is a second pass over the write: its validation, graph inserts
 /// and lookups, a few milliseconds of SQLite work. The alternative, embedding
@@ -936,9 +1007,11 @@ fn write_with_vectors<M: EmbeddingModel, T>(
         return write(None);
     };
     let revision = revision_key(embedder);
-    let planned: RefCell<Option<Vec<String>>> = RefCell::new(None);
+    let planned: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let mut plan = |documents: &[&str]| -> std::result::Result<Vec<Vec<f32>>, SemanticError> {
-        *planned.borrow_mut() = Some(documents.iter().map(|text| (*text).to_owned()).collect());
+        planned
+            .borrow_mut()
+            .extend(documents.iter().map(|text| (*text).to_owned()));
         Err(EmbeddingError::EmptyEmbedding.into())
     };
     let first = write(Some(VectorSink {
@@ -946,9 +1019,15 @@ fn write_with_vectors<M: EmbeddingModel, T>(
         revision: &revision,
         embed: &mut plan,
     }));
-    let Some(documents) = planned.take() else {
+    let documents = planned.take();
+    if documents.is_empty() {
         return first;
-    };
+    }
+    let mut seen = HashSet::new();
+    let documents: Vec<String> = documents
+        .into_iter()
+        .filter(|text| seen.insert(text.clone()))
+        .collect();
     let texts: Vec<&str> = documents.iter().map(String::as_str).collect();
     let vectors = embedder.embed_documents(&texts)?;
     if vectors.len() != documents.len() {
@@ -975,6 +1054,30 @@ fn write_with_vectors<M: EmbeddingModel, T>(
         revision: &revision,
         embed: &mut replay,
     }))
+}
+
+/// One batch of [`MemoryService::remember_many`]: planned, embedded and
+/// stored through [`write_with_vectors`]. If the model fails on the batch, each
+/// memory is tried on its own so the one it cannot embed is the one reported.
+fn remember_batch<M: EmbeddingModel>(
+    database: &mut Database,
+    embedder: Option<&M>,
+    drafts: &[NewMemory<'_>],
+) -> Vec<std::result::Result<Memory, String>> {
+    let written = write_with_vectors(embedder, |sink| {
+        database.remember_many_with_vectors(drafts, sink)
+    });
+    match written {
+        Ok(outcomes) => outcomes
+            .into_iter()
+            .map(|outcome| outcome.map_err(|error| error.to_string()))
+            .collect(),
+        Err(SemanticError::Embedding(_)) if drafts.len() > 1 => drafts
+            .chunks(1)
+            .flat_map(|draft| remember_batch(database, embedder, draft))
+            .collect(),
+        Err(error) => drafts.iter().map(|_| Err(error.to_string())).collect(),
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1334,12 +1437,12 @@ mod tests {
         domain::AccessSource,
         infrastructure::config::{EmbeddingConfig, RetrievalConfig},
         infrastructure::embedding::{EmbeddingError, EmbeddingModel},
-        infrastructure::sqlite::VectorSink,
+        infrastructure::sqlite::{NewMemory, VectorSink},
     };
 
     use super::{
         MemoryService, RecallRequest, SemanticError, ensure_embedder, fill_missing_vectors,
-        revision_key, semantic_results, write_with_vectors,
+        remember_batch, revision_key, semantic_results, write_with_vectors,
     };
 
     /// Counts `embed_documents` calls; vectors come from `FakeEmbedder`.
@@ -1380,6 +1483,7 @@ mod tests {
         batches: std::cell::RefCell<Vec<Vec<String>>>,
         singles: std::cell::RefCell<Vec<String>>,
         fail: Cell<bool>,
+        reject: Cell<Option<&'static str>>,
     }
 
     impl RecordingEmbedder {
@@ -1407,7 +1511,11 @@ mod tests {
         }
 
         fn embed_documents(&self, documents: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-            if self.fail.get() {
+            let rejected = self
+                .reject
+                .get()
+                .is_some_and(|word| documents.iter().any(|text| text.contains(word)));
+            if self.fail.get() || rejected {
                 return Err(EmbeddingError::EmptyEmbedding);
             }
             self.batches
@@ -1488,6 +1596,88 @@ mod tests {
 
         let stats = database.stats().unwrap();
         assert_eq!((stats.memories, stats.entities, stats.edges), (0, 0, 0));
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    fn draft<'a>(
+        content: &'a str,
+        scopes: &'a [String],
+        relations: &'a [Relation],
+    ) -> NewMemory<'a> {
+        NewMemory {
+            content,
+            memory_type: "fact",
+            importance: 0.0,
+            scopes,
+            entities: &[],
+            relations,
+        }
+    }
+
+    #[test]
+    fn a_batch_embeds_every_text_once_stores_each_memory_with_its_vector_and_reports_the_bad_one() {
+        let root = temp_root("bulk-batch");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let revision = revision_key(&embedder);
+        let (global, shared) = (["global".to_owned()], [api_depends_on_retry()]);
+        let drafts = [
+            draft("first", &global, &shared),
+            draft("", &global, &[]),
+            draft("second", &global, &shared),
+        ];
+
+        let outcomes = remember_batch(&mut database, Some(&embedder), &drafts);
+
+        assert!(outcomes[0].is_ok() && outcomes[2].is_ok());
+        assert!(outcomes[1].is_err(), "an empty memory is rejected alone");
+        let batches = embedder.batches.borrow();
+        assert_eq!(batches.len(), 1, "one embed call for the whole batch");
+        assert_eq!(
+            batches[0].len(),
+            5,
+            "two memories and the shared two entities and edge, once each"
+        );
+        let stats = database.stats().unwrap();
+        assert_eq!((stats.memories, stats.entities, stats.edges), (2, 2, 1));
+        for memory in outcomes.iter().flatten() {
+            assert!(
+                database
+                    .memory_embedding(memory.id, "test-model", &revision)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_memory_the_model_cannot_embed_is_not_stored_and_does_not_stop_its_batch() {
+        let root = temp_root("bulk-atomic");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        embedder.reject.set(Some("poison"));
+        let (global, relations) = (["global".to_owned()], [api_depends_on_retry()]);
+        let drafts = [
+            draft("fine", &global, &[]),
+            draft("poison pill", &global, &relations),
+            draft("also fine", &global, &[]),
+        ];
+
+        let outcomes = remember_batch(&mut database, Some(&embedder), &drafts);
+
+        assert_eq!(
+            outcomes.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        let stats = database.stats().unwrap();
+        assert_eq!(
+            (stats.memories, stats.entities, stats.edges),
+            (2, 0, 0),
+            "the rejected memory leaves no memory, entity or edge behind"
+        );
         drop(database);
         fs::remove_dir_all(root).expect("test database is removed");
     }
