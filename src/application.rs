@@ -62,13 +62,56 @@ pub enum ApplicationError {
     Code(String),
 }
 
+pub const DEFAULT_MEMORY_TYPE: &str = "observation";
+
+fn default_memory_type() -> String {
+    DEFAULT_MEMORY_TYPE.to_owned()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RememberRequest {
     pub content: String,
+    #[serde(default = "default_memory_type", alias = "type")]
     pub memory_type: String,
+    #[serde(default)]
     pub importance: f64,
+    #[serde(default)]
     pub scopes: Vec<String>,
+    #[serde(default)]
     pub entities: Vec<EntityReference>,
+    #[serde(default)]
     pub relations: Vec<Relation>,
+}
+
+/// The fields `update` can change; `None` keeps the stored value.
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+pub struct MemoryPatch {
+    pub content: Option<String>,
+    pub memory_type: Option<String>,
+    pub importance: Option<f64>,
+}
+
+impl MemoryPatch {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// A memory with the scopes and entities it is attached to.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ListedMemory {
+    #[serde(flatten)]
+    pub memory: Memory,
+    pub scopes: Vec<Scope>,
+    pub entities: Vec<Entity>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MemoryPage {
+    pub memories: Vec<ListedMemory>,
+    /// Pass as the offset of the next request; `None` on the last page.
+    pub next_offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -247,6 +290,35 @@ impl MemoryService {
             request.limit,
             request.offset,
         )
+    }
+
+    /// One page of [`Self::list`] with each memory's scopes and entities.
+    pub fn list_with_details(&self, request: &ListRequest) -> Result<MemoryPage> {
+        request.validate()?;
+        // One extra row tells whether another page exists.
+        let mut found = self.list_page(
+            &request.scopes,
+            request.memory_type.as_deref(),
+            request.limit + 1,
+            request.offset,
+        )?;
+        let next_offset = (found.len() > request.limit).then(|| request.offset + request.limit);
+        found.truncate(request.limit);
+        let ids = found.iter().map(|memory| memory.id).collect::<Vec<_>>();
+        let mut scopes = self.scopes_for(&ids)?;
+        let mut entities = self.entities_for(&ids)?;
+        let memories = found
+            .into_iter()
+            .map(|memory| ListedMemory {
+                scopes: scopes.remove(&memory.id).unwrap_or_default(),
+                entities: entities.remove(&memory.id).unwrap_or_default(),
+                memory,
+            })
+            .collect();
+        Ok(MemoryPage {
+            memories,
+            next_offset,
+        })
     }
 
     /// List the selected scopes plus global, newest first; default to the current scope.

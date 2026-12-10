@@ -1,22 +1,38 @@
 use std::{
     error::Error,
+    io::{Read, Write},
     time::{Duration, Instant},
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use graphmem::{
-    EntityReference, GraphDirection, Memory, Scope, SearchResult,
+    EntityReference, GraphDirection, SearchResult, StorageError,
     application::{
-        DEFAULT_GRAPH_DEPTH, DEFAULT_GRAPH_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_RECALL_LIMIT,
-        GraphDetails, GraphRequest, HealthOptions, HealthReport, ListRequest, MemoryDetails,
-        MemoryService, RecallRequest, RememberRequest,
+        ApplicationError, DEFAULT_GRAPH_DEPTH, DEFAULT_GRAPH_LIMIT, DEFAULT_LIST_LIMIT,
+        DEFAULT_MEMORY_TYPE, DEFAULT_RECALL_LIMIT, GraphDetails, GraphRequest, HealthOptions,
+        HealthReport, ListRequest, ListedMemory, MemoryDetails, MemoryPatch, MemoryService,
+        RecallRequest, RelateRequest, RelationDetails, RememberRequest, ScopeListing,
+        SemanticError,
     },
-    infrastructure::config::{ConfigOverrides, RetrievalOverrides},
+    domain::AccessSource,
+    infrastructure::config::{ConfigError, ConfigOverrides, RetrievalOverrides},
 };
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum Format {
+    #[default]
+    Text,
+    Json,
+}
 
 #[derive(Parser)]
 #[command(name = "gmem")]
 struct Cli {
+    /// Output format on stdout. Warnings and logs always go to stderr.
+    #[arg(long, global = true, value_enum, default_value_t)]
+    format: Format,
     /// Texts per embedding model call. Used when
     /// GRAPHMEM_EMBEDDING_BATCH_SIZE is unset; overrides `[embedding] batch_size`
     /// (default: 1 on CPU, 16 on CUDA).
@@ -60,16 +76,21 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Remember(RememberArgs),
+    /// Revise a memory in place; fields left out keep their stored value.
+    Update(UpdateArgs),
+    /// Store a directed relation between two entities in the graph.
+    Relate(RelateArgs),
     List(ListArgs),
     Show(ShowArgs),
     Search(SearchArgs),
     /// Count tokens with the active embedding model's tokenizer (local model files only).
     Tokens(TokensArgs),
     Graph(GraphArgs),
-    Forget {
-        id: i64,
-    },
+    Forget(ForgetArgs),
     Flush(FlushArgs),
+    /// Store totals: memories, scopes, entities, and edges.
+    Stats,
+    /// List the stored scopes, the current one, and which are writable.
     Scopes,
     Reembed,
     Doctor,
@@ -78,56 +99,147 @@ enum Command {
     Migrate,
     Version,
     Tui,
-    /// Outline and find symbols in the current Git checkout.
+    /// Outline and find symbols in a Git checkout.
     #[cfg(feature = "code")]
+    Code(CodeArgs),
+}
+
+#[cfg(feature = "code")]
+#[derive(Args)]
+struct CodeArgs {
+    /// Checkout, or any directory inside it, to read (default: the current directory).
+    #[arg(long, global = true)]
+    root: Option<std::path::PathBuf>,
     #[command(subcommand)]
-    Code(CodeCommand),
+    command: CodeCommand,
 }
 
 #[cfg(feature = "code")]
 #[derive(Subcommand)]
 enum CodeCommand {
-    /// Index the Git checkout containing PATH (default: the current directory).
+    /// Index the Git checkout containing PATH (default: --root, then the current directory).
     Index { path: Option<std::path::PathBuf> },
     /// List the symbols in FILE, re-indexing it first if it changed.
     Outline {
         file: String,
         #[arg(long)]
         depth: Option<usize>,
+        /// Symbols to skip, for paging.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Symbols to list (default: all).
+        #[arg(long, value_parser = positive())]
+        limit: Option<usize>,
     },
     /// List the imports declared in FILE, re-indexing it first if it changed.
-    Imports { file: String },
+    Imports {
+        file: String,
+        /// Imports to skip, for paging.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Imports to list (default: all).
+        #[arg(long, value_parser = positive())]
+        limit: Option<usize>,
+    },
     /// List the symbols changed between the merge base of BASE and HEAD, and HEAD.
     Diff {
         base: String,
         #[arg(default_value = "HEAD")]
         head: String,
+        /// Changed files to report (default: all).
+        #[arg(long, value_parser = positive())]
+        limit: Option<usize>,
     },
     /// Find indexed symbols by name, exact matches first.
     Find {
         query: String,
         #[arg(long)]
         kind: Option<String>,
-        #[arg(long, default_value_t = graphmem::application::code::DEFAULT_FIND_LIMIT)]
+        #[arg(long, default_value_t = graphmem::application::code::DEFAULT_FIND_LIMIT, value_parser = positive())]
         limit: usize,
     },
 }
 
+#[cfg(feature = "code")]
+fn positive() -> clap::builder::RangedU64ValueParser<usize> {
+    clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+}
+
+fn parse_entity(value: &str) -> Result<EntityReference, String> {
+    value
+        .split_once(':')
+        .map(|(kind, name)| (kind.trim(), name.trim()))
+        .filter(|(kind, name)| !kind.is_empty() && !name.is_empty())
+        .map(|(kind, name)| EntityReference {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+        })
+        .ok_or_else(|| "expected kind:name".to_owned())
+}
+
 #[derive(Args)]
 struct RememberArgs {
-    content: String,
-    #[arg(long = "type", default_value = "observation")]
+    /// Memory text; omit with --json -.
+    #[arg(required_unless_present = "json")]
+    content: Option<String>,
+    #[arg(long = "type", default_value = DEFAULT_MEMORY_TYPE)]
     memory_type: String,
     #[arg(long, default_value_t = 0.0)]
     importance: f64,
     #[arg(long = "scope")]
     scopes: Vec<String>,
+    /// Entity attached to the memory as kind:name; repeatable.
+    #[arg(long = "entity", value_parser = parse_entity)]
+    entities: Vec<EntityReference>,
+    /// Read the whole memory (content, memory_type, importance, scopes, entities,
+    /// relations) as JSON from stdin; the only accepted value is `-`.
+    #[arg(
+        long,
+        value_name = "-",
+        conflicts_with_all = ["content", "memory_type", "importance", "scopes", "entities"]
+    )]
+    json: Option<String>,
+}
+
+#[derive(Args)]
+struct UpdateArgs {
+    id: i64,
+    #[arg(long)]
+    content: Option<String>,
+    #[arg(long = "type")]
+    memory_type: Option<String>,
+    #[arg(long)]
+    importance: Option<f64>,
+    /// Scopes to find the memory in; a memory shared with a foreign scope is read-only.
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+    /// Read the fields from JSON on stdin in the shape `show --format json`
+    /// prints (`{"memory": {"content", "memory_type", "importance"}}`); the
+    /// only accepted value is `-`. Flags override it.
+    #[arg(long, value_name = "-")]
+    json: Option<String>,
+}
+
+#[derive(Args)]
+struct RelateArgs {
+    /// Source entity as kind:name.
+    #[arg(value_parser = parse_entity)]
+    source: EntityReference,
+    relation: String,
+    /// Target entity as kind:name.
+    #[arg(value_parser = parse_entity)]
+    target: EntityReference,
+    #[arg(long)]
+    metadata: Option<String>,
 }
 
 #[derive(Args)]
 struct ListArgs {
     #[arg(long = "scope")]
     scopes: Vec<String>,
+    /// Only memories of this type, ignoring case.
+    #[arg(long = "type")]
+    memory_type: Option<String>,
     #[arg(long, default_value_t = DEFAULT_LIST_LIMIT)]
     limit: usize,
     /// Memories to skip, for paging.
@@ -163,6 +275,12 @@ struct SearchArgs {
     query: String,
     #[arg(long = "scope")]
     scopes: Vec<String>,
+    /// Only memories of this type, ignoring case.
+    #[arg(long = "type")]
+    memory_type: Option<String>,
+    /// Rank with SQLite FTS5 instead of embeddings.
+    #[arg(long)]
+    lexical: bool,
     #[arg(long, default_value_t = DEFAULT_RECALL_LIMIT)]
     limit: usize,
 }
@@ -180,6 +298,14 @@ struct GraphArgs {
 }
 
 #[derive(Args)]
+struct ForgetArgs {
+    id: i64,
+    /// Scopes to find the memory in; every scope it has must be writable.
+    #[arg(long = "scope")]
+    scopes: Vec<String>,
+}
+
+#[derive(Args)]
 struct FlushArgs {
     #[arg(long)]
     yes: bool,
@@ -192,8 +318,112 @@ struct HealthArgs {
     idle_days: u32,
 }
 
-pub fn run() -> Result<(), Box<dyn Error>> {
+const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+macro_rules! say {
+    ($($arg:tt)*) => { writeln!(std::io::stdout().lock(), $($arg)*) };
+}
+
+#[cfg(feature = "code")]
+macro_rules! emit {
+    ($($arg:tt)*) => { write!(std::io::stdout().lock(), $($arg)*) };
+}
+
+type CliResult = Result<(), Box<dyn Error>>;
+
+/// 0 is success, 2 a request that cannot be served as given, 3 a missing memory
+/// or entity, and 1 anything else. clap rejects bad arguments with 2 itself.
+pub fn exit_code(error: &(dyn Error + 'static)) -> i32 {
+    match error.downcast_ref::<ApplicationError>() {
+        Some(ApplicationError::NotFound(_)) => 3,
+        Some(
+            ApplicationError::InvalidRequest(_)
+            | ApplicationError::InvalidScope
+            | ApplicationError::ReadOnlyScope { .. }
+            | ApplicationError::Config(ConfigError::Invalid(_)),
+        ) => 2,
+        Some(
+            ApplicationError::Storage(StorageError::Invalid { field, message })
+            | ApplicationError::Semantic(SemanticError::Storage(StorageError::Invalid {
+                field,
+                message,
+            })),
+        ) if is_rejected_input(field, message) => 2,
+        _ => 1,
+    }
+}
+
+/// Storage validation of caller input, as opposed to a broken invariant such
+/// as "memory was not created".
+fn is_rejected_input(field: &str, message: &str) -> bool {
+    field != "embedding" && matches!(message, "must not be empty" | "must be finite")
+}
+
+/// A closed pipe (`gmem list | head`) is not a failure.
+pub fn is_broken_pipe(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+fn invalid(message: impl Into<String>) -> Box<dyn Error> {
+    ApplicationError::InvalidRequest(message.into()).into()
+}
+
+fn access_source() -> Result<AccessSource, Box<dyn Error>> {
+    match std::env::var("GRAPHMEM_SOURCE").as_deref() {
+        Err(_) | Ok("" | "cli") => Ok(AccessSource::Cli),
+        Ok("agent") => Ok(AccessSource::Agent),
+        Ok(other) => Err(invalid(format!(
+            "GRAPHMEM_SOURCE must be cli or agent, not {other}"
+        ))),
+    }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(source: &str) -> Result<T, Box<dyn Error>> {
+    if source != "-" {
+        return Err(invalid("--json only reads from stdin; pass `--json -`"));
+    }
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut input)?;
+    if input.len() as u64 > MAX_JSON_BYTES {
+        return Err(invalid(format!(
+            "JSON payload is larger than {MAX_JSON_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice(&input)
+        .map_err(|error| invalid(format!("invalid JSON payload: {error}")))
+}
+
+fn output<T: Serialize>(
+    format: Format,
+    value: &T,
+    text: impl FnOnce(&T) -> std::io::Result<()>,
+) -> CliResult {
+    match format {
+        Format::Json => say!("{}", serde_json::to_string(value)?)?,
+        Format::Text => text(value)?,
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct UpdateDocument {
+    memory: UpdateMemory,
+}
+
+#[derive(Deserialize)]
+struct UpdateMemory {
+    id: Option<i64>,
+    #[serde(flatten)]
+    patch: MemoryPatch,
+}
+
+pub fn run() -> CliResult {
     let cli = Cli::parse();
+    let format = cli.format;
     let overrides = ConfigOverrides {
         embedding_batch_size: cli.embedding_batch_size,
         retrieval: RetrievalOverrides {
@@ -204,73 +434,135 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             damping: cli.retrieval_damping,
         },
     };
+    let open_as = |source: AccessSource| -> Result<MemoryService, Box<dyn Error>> {
+        Ok(MemoryService::open_default(overrides)?.with_access_source(source))
+    };
+    let open = || open_as(AccessSource::Cli);
     match cli.command {
         Command::Remember(args) => {
-            let mut service = MemoryService::open_default(overrides)?;
-            let memory = service.remember(RememberRequest {
-                content: args.content,
-                memory_type: args.memory_type,
-                importance: args.importance,
-                scopes: args.scopes,
-                entities: Vec::new(),
-                relations: Vec::new(),
+            let request = match args.json {
+                Some(source) => read_json(&source)?,
+                None => RememberRequest {
+                    content: args.content.unwrap_or_default(),
+                    memory_type: args.memory_type,
+                    importance: args.importance,
+                    scopes: args.scopes,
+                    entities: args.entities,
+                    relations: Vec::new(),
+                },
+            };
+            let write = open()?.remember(request)?;
+            print_warnings(&write.warnings);
+            output(format, &write, |write| {
+                say!("remembered: {}", write.memory.id)?;
+                Ok(())
             })?;
-            print_warnings(&memory.warnings);
-            println!("remembered: {}", memory.memory.id);
+        }
+        Command::Update(args) => {
+            let mut patch = match args.json {
+                Some(source) => {
+                    let memory = read_json::<UpdateDocument>(&source)?.memory;
+                    if memory.id.is_some_and(|id| id != args.id) {
+                        return Err(invalid(format!(
+                            "payload is for memory {}, not {}",
+                            memory.id.unwrap_or_default(),
+                            args.id
+                        )));
+                    }
+                    memory.patch
+                }
+                None => MemoryPatch::default(),
+            };
+            patch.content = args.content.or(patch.content);
+            patch.memory_type = args.memory_type.or(patch.memory_type);
+            patch.importance = args.importance.or(patch.importance);
+            if patch.is_empty() {
+                return Err(invalid("nothing to update; pass a field or --json -"));
+            }
+            let write = open()?.update(
+                args.id,
+                patch.content,
+                patch.memory_type,
+                patch.importance,
+                Some(&args.scopes),
+            )?;
+            print_warnings(&write.warnings);
+            output(format, &write, |write| {
+                say!("updated: {}", write.memory.id)?;
+                Ok(())
+            })?;
+        }
+        Command::Relate(args) => {
+            let relation = open()?.relate(RelateRequest {
+                source: args.source,
+                relation: args.relation,
+                target: args.target,
+                metadata: args.metadata,
+            })?;
+            output(format, &relation, print_relation)?;
         }
         Command::List(args) => {
             let request = ListRequest {
                 scopes: args.scopes,
+                memory_type: args.memory_type,
                 limit: args.limit,
                 offset: args.offset,
-                ..ListRequest::default()
             };
-            request.validate()?;
-            let service = MemoryService::open_default(overrides)?;
-            print_memories(service.list(&request)?);
+            let page = open()?.list_with_details(&request)?;
+            output(format, &page, |page| print_memories(&page.memories))?;
         }
         Command::Show(args) => {
-            let mut service = MemoryService::open_default(overrides)?;
-            print_memory_details(service.inspect(args.id, Some(&args.scopes))?);
+            let details = open_as(access_source()?)?.inspect(args.id, Some(&args.scopes))?;
+            output(format, &details, print_memory_details)?;
         }
         Command::Tokens(args) => {
-            let service = MemoryService::open_default(overrides)?;
+            let service = open()?;
             let counter = service.token_counter()?;
-            let limit = counter
-                .limit()
-                .map_or_else(|| "-".to_owned(), |limit| limit.to_string());
+            let limit = counter.limit();
+            let shown = limit.map_or_else(|| "-".to_owned(), |limit| limit.to_string());
             if args.over_limit {
-                for (id, tokens) in service.memories_over_token_limit(&args.scopes)? {
-                    println!("{id}\t{tokens}\t{limit}");
-                }
+                let over = service
+                    .memories_over_token_limit(&args.scopes)?
+                    .into_iter()
+                    .map(|(id, tokens)| json!({"id": id, "tokens": tokens, "limit": limit}))
+                    .collect::<Vec<_>>();
+                output(format, &over, |over| {
+                    for row in over {
+                        say!("{}\t{}\t{shown}", row["id"], row["tokens"])?;
+                    }
+                    Ok(())
+                })?;
             } else if let Some(id) = args.id {
                 let details = service.show(id, Some(&args.scopes))?;
-                println!("{id}\t{}\t{limit}", counter.count(&details.memory.content)?);
+                let tokens = counter.count(&details.memory.content)?;
+                let row = json!({"id": id, "tokens": tokens, "limit": limit});
+                output(format, &row, |_| say!("{id}\t{tokens}\t{shown}"))?;
             } else {
                 let text = match args.text {
                     Some(text) => text,
                     None => std::io::read_to_string(std::io::stdin())?,
                 };
-                println!("{}\t{limit}", counter.count(&text)?);
+                let tokens = counter.count(&text)?;
+                let row = json!({"tokens": tokens, "limit": limit});
+                output(format, &row, |_| say!("{tokens}\t{shown}"))?;
             }
         }
         Command::Search(args) => {
             let request = RecallRequest {
                 scopes: args.scopes,
+                memory_type: args.memory_type,
                 limit: args.limit,
+                use_embeddings: !args.lexical,
                 ..RecallRequest::new(args.query)
             };
-            request.validate()?;
-            let mut service = MemoryService::open_default(overrides)?;
-            let recalled = service.recall(&request)?;
+            let recalled = open_as(access_source()?)?.recall(&request)?;
             print_warnings(&recalled.warnings);
-            print_search_results(recalled.results);
+            output(format, &recalled, |recalled| {
+                print_search_results(&recalled.results)
+            })?;
         }
         Command::Graph(args) => {
-            let direction = args
-                .direction
-                .parse::<GraphDirection>()
-                .map_err(std::io::Error::other)?;
+            let direction = args.direction.parse::<GraphDirection>().map_err(invalid)?;
             let request = GraphRequest {
                 direction,
                 max_depth: args.max_depth,
@@ -280,30 +572,42 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     name: args.name,
                 })
             };
-            request.validate()?;
-            let service = MemoryService::open_default(overrides)?;
-            let details = service.graph(request)?;
-            print_graph_details(details);
+            let details = open()?.graph(request)?;
+            output(format, &details, print_graph_details)?;
         }
-        Command::Forget { id } => {
-            let service = MemoryService::open_default(overrides)?;
-            service.forget(id, None)?;
-            println!("forgot: {id}");
+        Command::Forget(args) => {
+            open()?.forget(args.id, Some(&args.scopes))?;
+            output(format, &json!({"forgot": args.id}), |_| {
+                say!("forgot: {}", args.id)?;
+                Ok(())
+            })?;
         }
         Command::Flush(args) => {
             if !args.yes {
-                return Err(std::io::Error::other("refusing to flush; rerun with --yes").into());
+                return Err(invalid("refusing to flush; rerun with --yes"));
             }
-            let mut service = MemoryService::open_default(overrides)?;
-            service.flush()?;
-            println!("flushed all memories and graph data");
+            open()?.flush()?;
+            output(format, &json!({"flushed": true}), |_| {
+                say!("flushed all memories and graph data")?;
+                Ok(())
+            })?;
+        }
+        Command::Stats => {
+            let stats = open()?.stats()?;
+            output(format, &stats, |stats| {
+                say!("memories: {}", stats.memories)?;
+                say!("scopes: {}", stats.scopes)?;
+                say!("entities: {}", stats.entities)?;
+                say!("edges: {}", stats.edges)?;
+                Ok(())
+            })?;
         }
         Command::Scopes => {
-            let service = MemoryService::open_default(overrides)?;
-            print_scopes(service.scopes()?);
+            let listing = open()?.scope_listing()?;
+            output(format, &listing, print_scopes)?;
         }
         Command::Reembed => {
-            let mut service = MemoryService::open_default(overrides)?;
+            let mut service = open()?;
             if service.embedding_config().enabled {
                 eprintln!("loading embedding model (first use may download it)...");
             }
@@ -314,10 +618,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     last_update = Instant::now();
                 }
             })?;
-            println!(
-                "reembedded {} memories, {} entities, {} edges under the current embedding model",
-                stats.memories, stats.entities, stats.edges
-            );
+            output(format, &stats, |stats| {
+                say!(
+                    "reembedded {} memories, {} entities, {} edges under the current embedding model",
+                    stats.memories,
+                    stats.entities,
+                    stats.edges
+                )?;
+                Ok(())
+            })?;
             if !stats.failures.is_empty() {
                 eprintln!("{} item(s) failed to reembed:", stats.failures.len());
                 for failure in &stats.failures {
@@ -327,37 +636,55 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Doctor => {
-            let service = MemoryService::open_default(overrides)?;
-            println!("database: {}", service.database_path().display());
-            println!("status: healthy");
+            let service = open()?;
+            let database = service.database_path().display().to_string();
+            output(
+                format,
+                &json!({"database": database, "status": "healthy"}),
+                |_| {
+                    say!("database: {database}")?;
+                    say!("status: healthy")
+                },
+            )?;
         }
         Command::Health(args) => {
-            let service = MemoryService::open_default(overrides)?;
-            print_health(&service.health(HealthOptions {
+            let report = open()?.health(HealthOptions {
                 idle_days: args.idle_days,
-            })?);
+            })?;
+            output(format, &report, print_health)?;
         }
         Command::Migrate => {
-            let service = MemoryService::open_default(overrides)?;
-            println!("schema version: {}", service.schema_version()?);
+            let version = open()?.schema_version()?;
+            output(format, &json!({"schema_version": version}), |_| {
+                say!("schema version: {version}")?;
+                Ok(())
+            })?;
         }
-        Command::Version => println!("gmem {}", env!("CARGO_PKG_VERSION")),
+        Command::Version => output(
+            format,
+            &json!({"version": env!("CARGO_PKG_VERSION")}),
+            |_| say!("gmem {}", env!("CARGO_PKG_VERSION")),
+        )?,
         Command::Tui => crate::tui::run(overrides)?,
         #[cfg(feature = "code")]
-        Command::Code(command) => run_code(command)?,
+        Command::Code(args) => run_code(format, args)?,
     }
     Ok(())
 }
 
 #[cfg(feature = "code")]
-fn run_code(command: CodeCommand) -> Result<(), Box<dyn Error>> {
+fn run_code(format: Format, args: CodeArgs) -> CliResult {
     use graphmem::application::code;
 
     let Some(mut service) = code::CodeService::open_default()? else {
         return Err("code tools are disabled ([code] enabled = false or GRAPHMEM_CODE=off)".into());
     };
-    let directory = std::env::current_dir()?;
-    match command {
+    let directory = match args.root {
+        Some(root) => root,
+        None => std::env::current_dir()?,
+    };
+    let page_limit = |limit: Option<usize>| limit.unwrap_or(code::UNLIMITED);
+    match args.command {
         CodeCommand::Index { path } => {
             let mut last_update = Instant::now();
             let report = service.index(&path.unwrap_or(directory), |done, total| {
@@ -366,38 +693,56 @@ fn run_code(command: CodeCommand) -> Result<(), Box<dyn Error>> {
                     last_update = Instant::now();
                 }
             })?;
-            println!(
-                "{}: {} indexed, {} unchanged, {} removed, {} skipped",
-                report.root.display(),
-                report.indexed,
-                report.unchanged,
-                report.removed,
-                report.skipped
-            );
             if report.truncated {
                 eprintln!("warning: too many source files; the rest were not indexed");
             }
             for failure in &report.failed {
                 eprintln!("failed: {failure}");
             }
+            output(format, &report, |report| {
+                say!(
+                    "{}: {} indexed, {} unchanged, {} removed, {} skipped",
+                    report.root.display(),
+                    report.indexed,
+                    report.unchanged,
+                    report.removed,
+                    report.skipped
+                )?;
+                Ok(())
+            })?;
         }
-        CodeCommand::Outline { file, depth } => {
+        CodeCommand::Outline {
+            file,
+            depth,
+            offset,
+            limit,
+        } => {
             let outline = service.outline(&directory, &file)?;
-            print!("{}", outline.to_text(depth, 0, code::UNLIMITED));
+            let limit = page_limit(limit);
+            match format {
+                Format::Json => output(format, &outline.page(depth, offset, limit), |_| Ok(()))?,
+                Format::Text => emit!("{}", outline.to_text(depth, offset, limit))?,
+            }
         }
-        CodeCommand::Imports { file } => {
+        CodeCommand::Imports {
+            file,
+            offset,
+            limit,
+        } => {
             let outline = service.outline(&directory, &file)?;
-            print!("{}", outline.imports_text(0, code::UNLIMITED));
+            let limit = page_limit(limit);
+            match format {
+                Format::Json => output(format, &outline.imports_page(offset, limit), |_| Ok(()))?,
+                Format::Text => emit!("{}", outline.imports_text(offset, limit))?,
+            }
         }
-        CodeCommand::Diff { base, head } => {
-            print!(
-                "{}",
-                code::diff(&directory, &base, &head, code::UNLIMITED)?.to_text()
-            );
+        CodeCommand::Diff { base, head, limit } => {
+            let diff = code::diff(&directory, &base, &head, page_limit(limit))?;
+            output(format, &diff, |diff| emit!("{}", diff.to_text()))?;
         }
         CodeCommand::Find { query, kind, limit } => {
             let found = service.find_symbol(&directory, &query, kind.as_deref(), limit)?;
-            print!("{}", found.to_text());
+            output(format, &found, |found| emit!("{}", found.to_text()))?;
         }
     }
     Ok(())
@@ -409,77 +754,99 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn print_memories(memories: Vec<Memory>) {
-    for memory in memories {
-        println!("{}\t{}\t{}", memory.id, memory.memory_type, memory.content);
+fn print_memories(memories: &[ListedMemory]) -> std::io::Result<()> {
+    for listed in memories {
+        let memory = &listed.memory;
+        say!("{}\t{}\t{}", memory.id, memory.memory_type, memory.content)?;
     }
+    Ok(())
 }
 
-fn print_search_results(results: Vec<SearchResult>) {
+fn print_relation(relation: &RelationDetails) -> std::io::Result<()> {
+    say!(
+        "related: {}:{} -{}-> {}:{}",
+        relation.source.kind,
+        relation.source.name,
+        relation.edge.relation,
+        relation.target.kind,
+        relation.target.name
+    )?;
+    Ok(())
+}
+
+fn print_search_results(results: &[SearchResult]) -> std::io::Result<()> {
     for result in results {
-        println!(
+        say!(
             "{}\t{}\t{}\t{}",
-            result.score, result.memory.id, result.memory.memory_type, result.memory.content
-        );
+            result.score,
+            result.memory.id,
+            result.memory.memory_type,
+            result.memory.content
+        )?;
     }
+    Ok(())
 }
 
-fn print_memory_details(details: MemoryDetails) {
+fn print_memory_details(details: &MemoryDetails) -> std::io::Result<()> {
     let scopes = details
         .scopes
         .iter()
         .map(|scope| scope.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    println!("id: {}", details.memory.id);
-    println!("type: {}", details.memory.memory_type);
-    println!("importance: {}", details.memory.importance);
-    println!("created_at: {}", details.memory.created_at);
-    println!("updated_at: {}", details.memory.updated_at);
-    println!("scopes: {scopes}");
+    say!("id: {}", details.memory.id)?;
+    say!("type: {}", details.memory.memory_type)?;
+    say!("importance: {}", details.memory.importance)?;
+    say!("created_at: {}", details.memory.created_at)?;
+    say!("updated_at: {}", details.memory.updated_at)?;
+    say!("scopes: {scopes}")?;
     let entities = details
         .entities
         .iter()
         .map(|entity| format!("{}:{}", entity.kind, entity.name))
         .collect::<Vec<_>>()
         .join(", ");
-    println!("entities: {entities}");
+    say!("entities: {entities}")?;
     for relation in &details.relations {
-        println!(
+        say!(
             "relation: {}:{} -{}-> {}:{}",
             relation.source.kind,
             relation.source.name,
             relation.edge.relation,
             relation.target.kind,
             relation.target.name
-        );
+        )?;
     }
-    println!("content:\n{}", details.memory.content);
+    say!("content:\n{}", details.memory.content)?;
+    Ok(())
 }
 
-fn print_graph_details(details: GraphDetails) {
-    println!(
+fn print_graph_details(details: &GraphDetails) -> std::io::Result<()> {
+    say!(
         "{}\t{}\t{}",
-        details.entity.kind, details.entity.name, details.entity.canonical_name
-    );
-    for path in details.paths {
+        details.entity.kind,
+        details.entity.name,
+        details.entity.canonical_name
+    )?;
+    for path in &details.paths {
         for (depth, hop) in path.hops.iter().enumerate() {
             let direction = match hop.direction {
                 GraphDirection::Incoming => "incoming",
                 GraphDirection::Outgoing => "outgoing",
                 GraphDirection::Both => unreachable!(),
             };
-            println!(
+            say!(
                 "{}\t{}\t{}\t{}\t{}",
                 depth + 1,
                 direction,
                 hop.edge.relation,
                 hop.entity.kind,
                 hop.entity.name
-            );
+            )?;
         }
-        println!();
+        say!()?;
     }
+    Ok(())
 }
 
 fn percent(part: usize, total: usize) -> String {
@@ -489,65 +856,82 @@ fn percent(part: usize, total: usize) -> String {
     format!("{:.0}%", part as f64 * 100.0 / total as f64)
 }
 
-fn print_health(report: &HealthReport) {
+fn print_health(report: &HealthReport) -> std::io::Result<()> {
     let total = report.memories;
-    println!("memories: {total}");
-    println!(
+    say!("memories: {total}")?;
+    say!(
         "never accessed: {} ({})",
         report.never_accessed,
         percent(report.never_accessed, total)
-    );
-    println!(
+    )?;
+    say!(
         "idle for {}+ days: {} ({})",
         report.idle_days,
         report.idle,
         percent(report.idle, total)
-    );
+    )?;
 
-    println!("\n{:<16}{:>7}{:>8}{:>6}", "type", "total", "never", "idle");
+    say!("\n{:<16}{:>7}{:>8}{:>6}", "type", "total", "never", "idle")?;
     for row in &report.by_type {
-        println!(
+        say!(
             "{:<16}{:>7}{:>8}{:>6}",
-            row.memory_type, row.total, row.never_accessed, row.idle
-        );
+            row.memory_type,
+            row.total,
+            row.never_accessed,
+            row.idle
+        )?;
     }
 
-    println!();
+    say!()?;
     match report.recall_log_days {
-        None => println!("recall log: empty (events are recorded from schema version 2 on)"),
+        None => say!("recall log: empty (events are recorded from schema version 2 on)")?,
         Some(days) => {
-            println!("recall log: since {days} day(s) ago");
-            println!("{:<8}{:<9}{:>8}{:>7}", "source", "kind", "events", "empty");
+            say!("recall log: since {days} day(s) ago")?;
+            say!("{:<8}{:<9}{:>8}{:>7}", "source", "kind", "events", "empty")?;
             for row in &report.recalls.rows {
-                println!(
+                say!(
                     "{:<8}{:<9}{:>8}{:>7}",
-                    row.source, row.kind, row.events, row.empty
-                );
+                    row.source,
+                    row.kind,
+                    row.events,
+                    row.empty
+                )?;
             }
-            println!(
+            say!(
                 "memories returned at least once: {} of {total}",
                 report.recalls.memories_returned
-            );
+            )?;
         }
     }
 
-    println!(
+    say!(
         "\nstale paths: {} memories reference paths missing from their checkout ({} not checkable)",
         report.stale.len(),
         report.unchecked
-    );
+    )?;
     for memory in &report.stale {
-        println!(
+        say!(
             "  #{} {}\t{}",
             memory.id,
             memory.memory_type,
             memory.missing.join(", ")
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn print_scopes(scopes: Vec<Scope>) {
-    for scope in scopes {
-        println!("{}\t{}", scope.id, scope.name);
+fn print_scopes(listing: &ScopeListing) -> std::io::Result<()> {
+    for scope in &listing.scopes {
+        say!(
+            "{}\t{}\t{}",
+            scope.name,
+            if scope.is_current { "current" } else { "-" },
+            if scope.writable {
+                "writable"
+            } else {
+                "read-only"
+            }
+        )?;
     }
+    Ok(())
 }

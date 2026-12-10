@@ -56,7 +56,10 @@ See [plugin setup and troubleshooting](docs/plugins.md).
 ```sh
 gmem remember "Use nextest for integration tests" \
   --type convention --scope repo:/absolute/path/to/project
-gmem search "integration tests"
+gmem search "integration tests" --format json
+gmem update 12 --importance 0.8
+gmem relate service:billing depends_on database:sessions
+gmem stats
 gmem tokens --over-limit   # memories the embedding model truncates
 gmem tui
 ```
@@ -67,6 +70,8 @@ memories; explicitly select other projects with `--scope`.
 Writes are limited to the current repository and `global`, including updates and
 deletions. `gmem scopes` lists the scopes in the store;
 `gmem list` pages through the memories of a selection.
+`--format json` prints machine-readable output for every command that prints results, and failures
+use distinct exit codes (2 invalid request, 3 not found); see the CLI reference.
 Data lives in `~/.graphmem`; set `GRAPHMEM_HOME` to use another directory.
 
 [CLI reference](docs/cli.md)

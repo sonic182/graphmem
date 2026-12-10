@@ -1,7 +1,7 @@
 ---
 name: graphmem-memory-sync
 description: Saves what a session or work block taught into Graphmem (gmem) memory in one pass - decisions with their rationale, conventions, constraints, resolved failure causes and owner preferences - revising stale memories instead of duplicating them. Use only when the user asks to sync memory at the end of a session or block, for example "sync memory" or "save what we learned", or the equivalent in other languages. Do not use for routine recall or remember during a task; that belongs to graphmem-for-dev.
-compatibility: Requires the gmem binary on PATH. `update` and entity/relation writes are temporarily unavailable on this experimental CLI-only branch.
+compatibility: Requires the gmem binary on PATH.
 ---
 
 # Sync memory
@@ -18,11 +18,10 @@ command rules are in `graphmem-for-dev`; load it first and do not restate it.
    thin, `gmem list` to see what is stored.
 3. Pick one action per fact:
    - A memory covers it and is still right: do nothing.
-   - A memory covers it but is stale or incomplete: `gmem forget` it and `gmem remember` the full
-     rewritten content, keeping the history that still matters (`update` is
-     temporarily unavailable).
+   - A memory covers it but is stale or incomplete: `gmem update <id> --content` with the full
+     rewritten content, keeping the history that still matters.
    - Nothing covers it: `gmem remember` it in the What/Why/Where/Learned shape
-     with a fitting `--type` (entities and relations cannot be attached yet).
+     with a fitting `--type` (attach entities with `--entity kind:name`).
    - A memory is wrong or fully superseded: `gmem show` it, then `gmem forget` it.
      If it only changed, rewrite it as above.
 4. Keep writes in the current repo scope, or `global` for knowledge that is

@@ -16,7 +16,7 @@ Skip both for logistical or no-code requests, and when Graphmem is unavailable. 
 
 Code navigation: use \`gmem code find <name>\`, \`gmem code outline <file>\`, \`gmem code imports <file>\`, and \`gmem code diff <base> [head]\` to find a definition by name, to list a file's symbols or imports, or to list the symbols changed between Git revisions before grepping or reading whole files; they keep their own index fresh. Use \`rg\`/\`ast-grep\` for plain text, call sites, and references, which they do not index. Before the first code lookup of the session, load the \`graphmem-code-analysis\` skill for which command fits a task and how to read its results.
 
-Load the \`graphmem-for-dev\` skill before storing anything. Entity and relation writes and \`update\` are temporarily unavailable on this experimental branch.`;
+Load the \`graphmem-for-dev\` skill before storing anything.`;
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function (pi) {

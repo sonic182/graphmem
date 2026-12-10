@@ -66,6 +66,7 @@ Embeddings run locally through Candle, default `sentence-transformers/msmarco-Mi
 ```sh
 gmem remember "…"   gmem list   gmem show <id>   gmem search "…"
 gmem graph <kind> <name>   gmem forget <id>   gmem flush
+gmem update <id>   gmem relate <src> <rel> <dst>   gmem stats
 gmem tokens   gmem scopes   gmem reembed   gmem doctor
 ```
 

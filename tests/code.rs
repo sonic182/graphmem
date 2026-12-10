@@ -1150,3 +1150,61 @@ fn config_can_disable_the_code_tools() {
             .contains("\"auto\" or a positive integer")
     );
 }
+
+#[test]
+fn code_commands_print_json_and_page_from_an_explicit_root() {
+    let sandbox = Sandbox::new("json");
+    let root = sandbox.repo.to_str().expect("repo path is UTF-8");
+    let outside = |args: &[&str]| {
+        let output = sandbox.gmem(&sandbox.root, args);
+        assert!(
+            output.status.success(),
+            "gmem {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("stdout is JSON")
+    };
+    let path = "lib/demo_web/components/core_components.ex";
+
+    let found = outside(&["code", "find", "flash", "--root", root, "--format", "json"]);
+    assert_eq!(found["hits"][0]["path"], path);
+    assert_eq!(found["hits"][0]["symbol"]["name"], "flash/1");
+
+    let page = outside(&[
+        "code", "outline", path, "--root", root, "--offset", "1", "--limit", "2", "--format",
+        "json",
+    ]);
+    assert_eq!(page["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(page["next_offset"], 3);
+    assert_eq!(page["symbols"][0]["depth"], 1);
+    let text = sandbox.gmem(
+        &sandbox.root,
+        &["code", "outline", path, "--root", root, "--limit", "1"],
+    );
+    assert!(String::from_utf8_lossy(&text.stdout).contains("next_offset 1 of"));
+
+    let imports = outside(&["code", "imports", path, "--root", root, "--format", "json"]);
+    assert_eq!(imports["symbols"][0]["name"], "Phoenix.Component");
+
+    git(&sandbox.repo, &["add", "."]);
+    git(&sandbox.repo, &["commit", "-q", "-m", "base"]);
+    fs::write(
+        sandbox.repo.join("app/extra.py"),
+        "def added_symbol():\n    pass\n",
+    )
+    .expect("new file is written");
+    git(&sandbox.repo, &["add", "."]);
+    git(&sandbox.repo, &["commit", "-q", "-m", "head"]);
+    let diff = outside(&["code", "diff", "HEAD~1", "--root", root, "--format", "json"]);
+    assert_eq!(diff["files"][0]["path"], "app/extra.py");
+    assert_eq!(diff["files"][0]["symbols"][0]["change"], "added");
+}
+
+#[test]
+fn code_failures_map_to_exit_codes() {
+    let sandbox = Sandbox::new("exit-codes");
+    let code = |args: &[&str]| sandbox.gmem(&sandbox.repo, args).status.code();
+    assert_eq!(code(&["code", "find", "load_config"]), Some(0));
+    assert_eq!(code(&["code", "diff", "no-such-revision"]), Some(1));
+    assert_eq!(code(&["code", "outline", "app/missing.py"]), Some(1));
+}
