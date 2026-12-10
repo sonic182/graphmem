@@ -23,7 +23,8 @@ use super::{
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+// Longer than the server's drain, so a stop during a request still succeeds.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 const LOCK_NOTICE: &str = "waiting for another gmem server command";
 
@@ -44,19 +45,13 @@ enum Probe {
     NotRunning,
 }
 
-/// Asks the socket for `hello`. A missing or refusing socket means no server;
-/// a server that accepts but does not answer is an error, never "stale".
+/// Asks the socket for `hello`. A missing, refusing or resetting socket means
+/// no server; one that accepts but does not answer in time is an error. Callers
+/// that delete files probe again under the lock first.
 fn probe(paths: &ServerPaths) -> Result<Probe, ServerError> {
-    match connect(paths, Some(PROBE_TIMEOUT)) {
-        Ok(mut client) => client.hello().map(Probe::Running),
-        Err(ServerError::Io(error))
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(Probe::NotRunning)
-        }
+    match connect(paths, Some(PROBE_TIMEOUT)).and_then(|mut client| client.hello()) {
+        Ok(hello) => Ok(Probe::Running(hello)),
+        Err(error) if error.server_is_gone() => Ok(Probe::NotRunning),
         Err(error) => Err(error),
     }
 }
@@ -78,19 +73,21 @@ fn restrict_data_dir(paths: &ServerPaths) -> io::Result<()> {
     fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o700))
 }
 
-/// The running server, or `None`; leftovers of a dead one are removed.
+/// The running server, or `None`; leftovers of a dead one are removed. A data
+/// directory without a socket or pid file is never touched.
 pub fn status(paths: &ServerPaths) -> Result<Option<Hello>, ServerError> {
+    if let Probe::Running(hello) = probe(paths)? {
+        return Ok(Some(hello));
+    }
+    if !paths.socket.exists() && !paths.pid.exists() {
+        return Ok(None);
+    }
+    let _lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
     match probe(paths)? {
         Probe::Running(hello) => Ok(Some(hello)),
         Probe::NotRunning => {
-            let _lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
-            match probe(paths)? {
-                Probe::Running(hello) => Ok(Some(hello)),
-                Probe::NotRunning => {
-                    remove_leftovers(paths)?;
-                    Ok(None)
-                }
-            }
+            remove_leftovers(paths)?;
+            Ok(None)
         }
     }
 }
@@ -102,6 +99,7 @@ pub fn start(
     config: &EmbeddingConfig,
     extra_args: &[String],
 ) -> Result<StartOutcome, ServerError> {
+    paths.check_socket_path()?;
     restrict_data_dir(paths)?;
     let lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
     match probe(paths)? {
@@ -121,7 +119,13 @@ pub fn start(
     }
     let mut child = spawn(paths, extra_args)?;
     drop(lock);
-    wait_until_ready(paths, &mut child).map(StartOutcome::Started)
+    let hello = wait_until_ready(paths, &mut child)?;
+    // A concurrent start may have won; then the server is not our child.
+    Ok(if hello.pid == child.id() {
+        StartOutcome::Started(hello)
+    } else {
+        StartOutcome::AlreadyRunning(hello)
+    })
 }
 
 fn spawn(paths: &ServerPaths, extra_args: &[String]) -> Result<Child, ServerError> {
@@ -134,7 +138,6 @@ fn spawn(paths: &ServerPaths, extra_args: &[String]) -> Result<Child, ServerErro
     command
         .args(extra_args)
         .args(["server", "run"])
-        .current_dir(&paths.dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
@@ -169,13 +172,24 @@ fn wait_until_ready(paths: &ServerPaths, child: &mut Child) -> Result<Hello, Ser
 /// Asks the server to shut down and waits until its files are gone; falls back
 /// to SIGTERM when it does not.
 pub fn stop(paths: &ServerPaths) -> Result<StopOutcome, ServerError> {
-    let Some(hello) = status(paths)? else {
-        return Ok(StopOutcome::NotRunning);
+    let hello = match status(paths) {
+        Ok(Some(hello)) => hello,
+        Ok(None) => return Ok(StopOutcome::NotRunning),
+        Err(error) => return stop_unresponsive(paths, error),
     };
-    connect(paths, Some(PROBE_TIMEOUT))?.shutdown()?;
-    if !wait_until_gone(paths, STOP_TIMEOUT)? {
-        terminate(hello.pid)?;
-        if !wait_until_gone(paths, STOP_TIMEOUT)? {
+    let asked = connect(paths, Some(PROBE_TIMEOUT)).and_then(|mut client| client.shutdown());
+    match asked {
+        Err(error) if !error.server_is_gone() && !matches!(error, ServerError::Remote(_)) => {
+            return Err(error);
+        }
+        _ => {}
+    }
+    if !wait_until_gone(paths, STOP_TIMEOUT) {
+        if status(paths)?.is_none() {
+            return Ok(StopOutcome::Stopped { pid: hello.pid });
+        }
+        terminate(paths, hello.pid)?;
+        if !wait_until_gone(paths, STOP_TIMEOUT) {
             return Err(ServerError::Failed(format!(
                 "the server (pid {}) did not stop",
                 hello.pid
@@ -185,23 +199,70 @@ pub fn stop(paths: &ServerPaths) -> Result<StopOutcome, ServerError> {
     Ok(StopOutcome::Stopped { pid: hello.pid })
 }
 
-fn wait_until_gone(paths: &ServerPaths, timeout: Duration) -> Result<bool, ServerError> {
+/// The server holds its socket but does not answer: signal the process named
+/// in the pid file, if that pid is alive and is a `gmem server`.
+fn stop_unresponsive(paths: &ServerPaths, cause: ServerError) -> Result<StopOutcome, ServerError> {
+    let pid = read_pid(paths)
+        .filter(|&pid| pid > 1 && alive(pid) && looks_like_server(pid))
+        .ok_or(cause)?;
+    terminate(paths, pid)?;
+    if !wait_until_gone(paths, STOP_TIMEOUT) {
+        return Err(ServerError::Failed(format!(
+            "the server (pid {pid}) did not stop"
+        )));
+    }
+    Ok(StopOutcome::Stopped { pid })
+}
+
+fn wait_until_gone(paths: &ServerPaths, timeout: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < timeout {
         // Errors are expected while the server closes its socket.
         if matches!(probe(paths), Ok(Probe::NotRunning)) && !paths.pid.exists() {
-            return Ok(true);
+            return true;
         }
         thread::sleep(POLL);
     }
-    Ok(false)
+    false
 }
 
-fn terminate(pid: u32) -> Result<(), ServerError> {
-    let status = Command::new("kill")
+fn read_pid(paths: &ServerPaths) -> Option<u32> {
+    fs::read_to_string(&paths.pid).ok()?.trim().parse().ok()
+}
+
+fn alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn looks_like_server(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|output| {
+            let args = String::from_utf8_lossy(&output.stdout);
+            args.contains("server") && args.contains("run")
+        })
+}
+
+/// Signals only the pid the pid file names. A process that is already gone is
+/// the outcome we wanted.
+fn terminate(paths: &ServerPaths, pid: u32) -> Result<(), ServerError> {
+    if pid <= 1 || read_pid(paths) != Some(pid) {
+        return Err(ServerError::Failed(format!(
+            "refusing to signal pid {pid}: it is not the pid in {}",
+            paths.pid.display()
+        )));
+    }
+    let signalled = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
-        .status()?;
-    if status.success() {
+        .stderr(Stdio::null())
+        .status()?
+        .success();
+    if signalled || !alive(pid) {
         Ok(())
     } else {
         Err(ServerError::Failed(format!("could not signal pid {pid}")))
@@ -215,6 +276,7 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
+        let _lock = FileLock::exclusive(&self.paths.lock, LOCK_NOTICE);
         let ours = fs::read_to_string(&self.paths.pid)
             .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
         if ours {
@@ -223,8 +285,19 @@ impl Drop for Registration<'_> {
     }
 }
 
+fn write_pid_file(paths: &ServerPaths) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&paths.pid)?;
+    writeln!(file, "{}", std::process::id())
+}
+
 /// Serves in the foreground until stopped. Fails when a server already runs.
 pub fn run(paths: &ServerPaths, config: EmbeddingConfig) -> Result<(), ServerError> {
+    paths.check_socket_path()?;
     restrict_data_dir(paths)?;
     install_signal_handlers();
     let lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
@@ -236,15 +309,12 @@ pub fn run(paths: &ServerPaths, config: EmbeddingConfig) -> Result<(), ServerErr
     }
     remove_leftovers(paths)?;
     let listener = Listener::bind(&paths.socket)?;
+    if let Err(error) = write_pid_file(paths) {
+        let _ = remove_leftovers(paths);
+        return Err(error.into());
+    }
+    drop(lock);
     let registration = Registration { paths };
-    let mut pid_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&paths.pid)?;
-    writeln!(pid_file, "{}", std::process::id())?;
-    drop((pid_file, lock));
     tracing::info!(socket = %paths.socket.display(), model = %config.model, "embedding server listening");
     let result = serve(listener, config);
     drop(registration);

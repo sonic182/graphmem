@@ -2,8 +2,9 @@
 //! `shutdown`, SIGTERM/SIGINT, or after a period without requests.
 
 use std::{
+    io::{self, Read},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -18,17 +19,28 @@ use crate::infrastructure::{
 use super::{
     ServerError,
     protocol::{
-        Embedded, Hello, PROTOCOL_VERSION, Request, Response, TextKind, parse_request, read_frame,
-        write_frame,
+        Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        Request, Response, TextKind, parse_request, read_frame, write_frame,
     },
     transport::{Listener, Stream},
 };
 
 const DEFAULT_IDLE: Duration = Duration::from_secs(300);
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+/// A connection may sit silent this long between requests.
+const IDLE_CONNECTION: Duration = Duration::from_secs(5);
+/// Once a frame has started, all of it must arrive within this long.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connections that may use every op.
 const MAX_CONNECTIONS: usize = 16;
+/// Extra connections that may only use hello, ping and shutdown, so a full
+/// server can still be inspected and stopped.
+const CONTROL_RESERVE: usize = 4;
+/// Dimensions assumed for the reply-size estimate until the model has loaded.
+const ASSUMED_DIMENSIONS: usize = 1536;
+const LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -104,10 +116,32 @@ impl State {
         }
     }
 
+    /// Rejects a request before computing whatever its reply could not hold.
+    fn check_reply_fits(&self, texts: usize) -> Result<(), String> {
+        if texts > MAX_EMBED_TEXTS {
+            return Err(format!(
+                "{texts} texts in one request; send at most {MAX_EMBED_TEXTS}"
+            ));
+        }
+        let dimensions = match self.dimensions.load(Ordering::Relaxed) {
+            0 => ASSUMED_DIMENSIONS,
+            known => known,
+        };
+        let per_text = dimensions * JSON_BYTES_PER_VALUE;
+        if texts * per_text > MAX_FRAME_BYTES {
+            return Err(format!(
+                "{texts} texts of {dimensions} dimensions do not fit one reply; send at most {} per request",
+                MAX_FRAME_BYTES / per_text
+            ));
+        }
+        Ok(())
+    }
+
     fn embed(&self, kind: TextKind, texts: &[String]) -> Result<Embedded, String> {
         if !self.config.enabled {
             return Err("embeddings are disabled in the server's configuration".to_owned());
         }
+        self.check_reply_fits(texts.len())?;
         let mut slot = self.embedder.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
             let embedder = Embedder::load(&self.config).map_err(|error| error.to_string())?;
@@ -151,9 +185,31 @@ impl Drop for Counted<'_> {
     }
 }
 
+/// An admitted connection; frees its place when the connection thread ends.
+struct ConnectionSlot(Arc<State>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Lets a repeating failure through once per interval.
+struct LogLimiter(Option<Instant>);
+
+impl LogLimiter {
+    fn ready(&mut self) -> bool {
+        let due = self.0.is_none_or(|last| last.elapsed() >= LOG_INTERVAL);
+        if due {
+            self.0 = Some(Instant::now());
+        }
+        due
+    }
+}
+
 /// Serves until a stop is requested or the server has been idle too long.
 pub fn serve(listener: Listener, config: EmbeddingConfig) -> Result<(), ServerError> {
-    let state = std::sync::Arc::new(State {
+    let state = Arc::new(State {
         config,
         idle: idle_timeout(),
         embedder: Mutex::new(None),
@@ -163,6 +219,7 @@ pub fn serve(listener: Listener, config: EmbeddingConfig) -> Result<(), ServerEr
         in_flight: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
     });
+    let mut errors = LogLimiter(None);
     while !STOP.load(Ordering::Relaxed) {
         if state.in_flight.load(Ordering::SeqCst) == 0 && state.idle_for() >= state.idle {
             tracing::info!(
@@ -171,16 +228,14 @@ pub fn serve(listener: Listener, config: EmbeddingConfig) -> Result<(), ServerEr
             );
             break;
         }
+        listener.wait(ACCEPT_POLL);
         match listener.accept() {
-            Ok(Some(stream)) => {
-                let state = state.clone();
-                thread::Builder::new()
-                    .name("gmem-server-connection".to_owned())
-                    .spawn(move || connection(&state, stream))?;
-            }
-            Ok(None) => thread::sleep(ACCEPT_POLL),
+            Ok(Some(stream)) => admit(&state, stream, &mut errors),
+            Ok(None) => {}
             Err(error) => {
-                tracing::warn!(%error, "accepting a connection failed");
+                if errors.ready() {
+                    tracing::warn!(%error, "accepting a connection failed");
+                }
                 thread::sleep(ACCEPT_POLL);
             }
         }
@@ -193,22 +248,78 @@ pub fn serve(listener: Listener, config: EmbeddingConfig) -> Result<(), ServerEr
     Ok(())
 }
 
-fn connection(state: &State, mut stream: Stream) {
-    let _connection = Counted::new(&state.connections);
-    if state.connections.load(Ordering::SeqCst) > MAX_CONNECTIONS {
-        let busy = Response::Error {
-            message: "server busy: too many connections".to_owned(),
-        };
-        let _ = write_frame(&mut stream, &busy);
+/// Counts the connection before any thread exists, so a flood cannot spawn
+/// unbounded threads, and a failed spawn only costs that connection.
+fn admit(state: &Arc<State>, mut stream: Stream, errors: &mut LogLimiter) {
+    let previous = state.connections.fetch_add(1, Ordering::SeqCst);
+    let slot = ConnectionSlot(state.clone());
+    if previous >= MAX_CONNECTIONS + CONTROL_RESERVE {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = write_frame(&mut stream, &busy());
         return;
     }
-    if stream.set_read_timeout(Some(CONNECTION_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(CONNECTION_TIMEOUT)).is_err()
+    let reserved = previous >= MAX_CONNECTIONS;
+    let state = state.clone();
+    let spawned = thread::Builder::new()
+        .name("gmem-server-connection".to_owned())
+        .spawn(move || connection(&state, stream, reserved, slot));
+    if let Err(error) = spawned
+        && errors.ready()
     {
+        tracing::warn!(%error, "cannot start a connection thread");
+    }
+}
+
+fn busy() -> Response {
+    Response::Error {
+        message: "server busy: too many connections".to_owned(),
+    }
+}
+
+/// Reads with a deadline that starts as the idle limit and, once the first
+/// byte of a frame arrives, becomes the time the whole frame may take.
+struct Deadline<'a> {
+    stream: &'a mut Stream,
+    deadline: Instant,
+    started: bool,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(1) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        let count = self.stream.read(buffer)?;
+        if count > 0 && !self.started {
+            self.started = true;
+            self.deadline = Instant::now() + FRAME_TIMEOUT;
+        }
+        Ok(count)
+    }
+}
+
+fn read_request(stream: &mut Stream) -> Result<Option<Vec<u8>>, ServerError> {
+    read_frame(&mut Deadline {
+        stream,
+        deadline: Instant::now() + IDLE_CONNECTION,
+        started: false,
+    })
+}
+
+fn error_frame(message: impl Into<String>) -> Response {
+    Response::Error {
+        message: message.into(),
+    }
+}
+
+fn connection(state: &State, mut stream: Stream, reserved: bool, _slot: ConnectionSlot) {
+    if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
         return;
     }
     loop {
-        let request = match read_frame(&mut stream) {
+        let request = match read_request(&mut stream) {
             Ok(Some(frame)) => parse_request(&frame),
             Ok(None) | Err(ServerError::Io(_)) => return,
             Err(error) => Err(error),
@@ -216,17 +327,18 @@ fn connection(state: &State, mut stream: Stream) {
         let request = match request {
             Ok(request) => request,
             Err(error) => {
-                let _ = write_frame(
-                    &mut stream,
-                    &Response::Error {
-                        message: error.to_string(),
-                    },
-                );
+                let _ = write_frame(&mut stream, &error_frame(error.to_string()));
                 return;
             }
         };
+        if STOP.load(Ordering::Relaxed) {
+            let _ = write_frame(&mut stream, &error_frame("server is shutting down"));
+            return;
+        }
         let stopping = matches!(request, Request::Shutdown);
-        let response = {
+        let response = if reserved && matches!(request, Request::Embed { .. }) {
+            busy()
+        } else {
             let _in_flight = Counted::new(&state.in_flight);
             let activity = matches!(request, Request::Embed { .. } | Request::Ping);
             let response = state.dispatch(request);
@@ -245,15 +357,16 @@ fn connection(state: &State, mut stream: Stream) {
     }
 }
 
-/// An answer too large for one frame is replaced by an error the client can act on.
+/// A reply too large for one frame is replaced by an error the client can act on.
 fn write_response(stream: &mut Stream, response: Response) -> Result<(), ServerError> {
     match write_frame(stream, &response) {
-        Err(ServerError::Protocol(message)) => write_frame(
+        Err(ServerError::FrameTooLarge(size)) => write_frame(
             stream,
-            &Response::Error {
-                message: format!("{message}; send fewer texts per request"),
-            },
+            &error_frame(format!(
+                "the reply of {size} bytes exceeds the {MAX_FRAME_BYTES} byte limit; send fewer texts per request"
+            )),
         ),
+        Err(ServerError::Protocol(message)) => write_frame(stream, &error_frame(message)),
         result => result,
     }
 }

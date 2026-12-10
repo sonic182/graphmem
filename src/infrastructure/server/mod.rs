@@ -27,12 +27,34 @@ pub enum ServerError {
     Io(#[from] io::Error),
     #[error("server protocol error: {0}")]
     Protocol(String),
+    #[error("frame of {0} bytes exceeds the 8 MiB limit")]
+    FrameTooLarge(usize),
+    #[error("the server closed the connection without answering")]
+    Closed,
     #[error("server refused the request: {0}")]
     Remote(String),
     #[error("the embedding server is not running")]
     NotRunning,
     #[error("{0}")]
     Failed(String),
+}
+
+impl ServerError {
+    /// Whether the error means that no server is (any longer) behind the socket.
+    pub(crate) fn server_is_gone(&self) -> bool {
+        match self {
+            Self::Closed => true,
+            Self::Io(error) => matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// Where the server keeps its files, all inside the data directory.
@@ -54,6 +76,21 @@ impl ServerPaths {
             lock: data_dir.join("server.lock"),
             log: data_dir.join("server.log"),
         }
+    }
+}
+
+impl ServerPaths {
+    /// Unix socket paths are limited to about 104 bytes, counting the terminator.
+    pub fn check_socket_path(&self) -> Result<(), ServerError> {
+        let length = self.socket.as_os_str().len();
+        if length > 100 {
+            return Err(ServerError::Failed(format!(
+                "the socket path is {length} bytes, too long for a Unix socket; \
+                 use a shorter GRAPHMEM_HOME ({})",
+                self.socket.display()
+            )));
+        }
+        Ok(())
     }
 }
 

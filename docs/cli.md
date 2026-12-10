@@ -381,7 +381,7 @@ commands exit with code 2 and "not supported on Windows yet".
 
 | Command | Effect |
 | --- | --- |
-| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running with the configured model: prints `already running: ...` and exits 0. Running with a different model: exits 1, asking for `restart`. |
+| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running with the configured model: prints `already running: ...` and exits 0. Running with a different model or revision: exits 1, asking for `restart`. Only the model and revision are compared; any other changed setting (backend, batch size, cache directory) needs `restart`. Exits 2 when embeddings are disabled. |
 | `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not. Exits 0 when nothing runs. |
 | `gmem server restart` | `stop`, then `start`. This is how a changed model or `config.toml` takes effect. |
 | `gmem server status` | Prints pid, socket, model, dimensions, uptime and idle seconds; exit 3 if no server runs. |
@@ -395,7 +395,9 @@ answers a `hello`; a dead pid or a refused connection is a stale server, and
 `start` replaces its files. The server reads its model and backend from the
 same environment variables and `config.toml` as other commands; `start` passes
 `--embedding-batch-size` on to the server. The socket path must fit the
-operating system's limit (about 100 bytes), so keep `GRAPHMEM_HOME` short.
+operating system's limit (about 100 bytes), so keep `GRAPHMEM_HOME` short;
+`start` and `run` fail with a clear message otherwise. A relative
+`GRAPHMEM_HOME` is resolved against the working directory of the command.
 
 The server loads the model on the first `embed` request, not at startup, and
 keeps it until it exits. `hello` therefore reports the configured model without
@@ -419,8 +421,21 @@ length and a JSON document, at most 8 MiB in either direction. Requests carry
 A bad frame, an unknown op, or an unsupported protocol version gets
 `{"type":"error","message"}` and the server closes that connection but keeps
 running; a failed `embed` gets the same error and leaves the connection open.
-Inference is serialized (one model, one lock), each connection has its own
-thread, and at most 16 connections are served at once.
+Inference is serialized (one model, one lock) and each connection has its own
+thread. At most 16 connections may use every op; 4 more are accepted for
+`hello`, `ping` and `shutdown` only (`embed` there answers "server busy"), so a
+busy server can still be inspected and stopped, and further connections get a
+"server busy" error frame. A request carries at most 256 texts, and one whose
+reply could not fit in 8 MiB (estimated from the model's dimensions, 1536
+until they are known) is refused before any work is done: clients split larger
+batches.
+
+Clients must expect disconnects. A connection that sends nothing for 5 seconds
+is closed, a frame must arrive within 10 seconds of its first byte, and the
+whole server exits after 5 idle minutes, so a client reconnects (and may
+`start` the server again) instead of holding a connection. After `shutdown`
+or SIGTERM the server answers new requests on open connections with an error
+and finishes requests already running for up to 5 seconds.
 
 ## `gmem code`
 

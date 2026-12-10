@@ -46,8 +46,14 @@ mod unix {
         let data_dir = database_path
             .parent()
             .ok_or("the data directory is unknown")?;
-        let paths = ServerPaths::new(data_dir);
-        let config = embedding_config(data_dir, &overrides)?;
+        let data_dir = std::path::absolute(data_dir)?;
+        let paths = ServerPaths::new(&data_dir);
+        let config = embedding_config(&data_dir, &overrides)?;
+        if !config.enabled && matches!(command, ServerCommand::Start | ServerCommand::Restart) {
+            return Err(crate::cli::invalid(
+                "embeddings are disabled (GRAPHMEM_EMBEDDINGS or [embedding] enabled); the server has nothing to serve",
+            ));
+        }
         match command {
             ServerCommand::Run => server::run(&paths, config)?,
             ServerCommand::Start => start(&paths, &config, &overrides)?,

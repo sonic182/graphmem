@@ -9,6 +9,10 @@ use super::ServerError;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Most texts one `embed` request may carry; clients split larger batches.
+pub const MAX_EMBED_TEXTS: usize = 256;
+/// Upper bound of one embedding value in a JSON reply, comma included.
+pub const JSON_BYTES_PER_VALUE: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,15 +69,22 @@ pub enum Response {
     Error { message: String },
 }
 
+/// The version is checked before the op, so a request from a newer protocol
+/// is reported as unsupported rather than as an unknown op.
 pub fn parse_request(frame: &[u8]) -> Result<Request, ServerError> {
-    let envelope: Envelope = serde_json::from_slice(frame)
-        .map_err(|error| ServerError::Protocol(format!("bad request: {error}")))?;
-    if envelope.protocol != PROTOCOL_VERSION {
+    #[derive(Deserialize)]
+    struct Version {
+        protocol: u32,
+    }
+    let bad = |error: serde_json::Error| ServerError::Protocol(format!("bad request: {error}"));
+    let version: Version = serde_json::from_slice(frame).map_err(bad)?;
+    if version.protocol != PROTOCOL_VERSION {
         return Err(ServerError::Protocol(format!(
             "unsupported protocol {}; this server speaks {PROTOCOL_VERSION}",
-            envelope.protocol
+            version.protocol
         )));
     }
+    let envelope: Envelope = serde_json::from_slice(frame).map_err(bad)?;
     Ok(envelope.request)
 }
 
@@ -81,10 +92,7 @@ pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> Result<()
     let payload = serde_json::to_vec(value)
         .map_err(|error| ServerError::Protocol(format!("cannot encode frame: {error}")))?;
     if payload.len() > MAX_FRAME_BYTES {
-        return Err(ServerError::Protocol(format!(
-            "frame of {} bytes exceeds the {MAX_FRAME_BYTES} byte limit",
-            payload.len()
-        )));
+        return Err(ServerError::FrameTooLarge(payload.len()));
     }
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -105,9 +113,7 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError
     }
     let length = u32::from_be_bytes(header) as usize;
     if length > MAX_FRAME_BYTES {
-        return Err(ServerError::Protocol(format!(
-            "frame of {length} bytes exceeds the {MAX_FRAME_BYTES} byte limit"
-        )));
+        return Err(ServerError::FrameTooLarge(length));
     }
     let mut payload = vec![0u8; length];
     reader.read_exact(&mut payload)?;
@@ -132,9 +138,7 @@ impl<S: Read + Write> Client<S> {
                 request,
             },
         )?;
-        let frame = read_frame(&mut self.stream)?.ok_or_else(|| {
-            ServerError::Protocol("server closed the connection without answering".to_owned())
-        })?;
+        let frame = read_frame(&mut self.stream)?.ok_or(ServerError::Closed)?;
         match serde_json::from_slice(&frame)
             .map_err(|error| ServerError::Protocol(format!("bad response: {error}")))?
         {

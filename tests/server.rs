@@ -3,16 +3,19 @@
 use std::{
     fs,
     io::{Read, Write},
+    net::TcpListener,
     os::unix::{fs::PermissionsExt, net::UnixStream},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use graphmem::infrastructure::{
     config::{ConfigOverrides, embedding_config},
     embedding::Embedder,
+    file_lock::FileLock,
     model_cache::ModelCache,
     server::{self, PROTOCOL_VERSION, ServerPaths, TextKind},
 };
@@ -22,12 +25,11 @@ struct Home {
 }
 
 impl Home {
+    /// Short on purpose: a Unix socket path must stay under about 100 bytes.
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("gmem-server-{}-{nonce}", std::process::id()));
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gs{}-{id}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self { dir }
     }
@@ -40,6 +42,7 @@ impl Home {
         Command::new(env!("CARGO_BIN_EXE_gmem"))
             .args(args)
             .env("GRAPHMEM_HOME", &self.dir)
+            .env_remove("GRAPHMEM_EMBEDDING_CACHE_DIR")
             .envs(envs.iter().copied())
             .output()
             .expect("gmem runs")
@@ -169,15 +172,151 @@ fn start_replaces_the_files_of_a_dead_server() {
 }
 
 #[test]
-fn an_idle_server_exits_and_removes_its_files() {
+fn ping_defers_the_idle_exit_but_hello_does_not() {
     let home = Home::new();
-    let envs = [("GRAPHMEM_SERVER_IDLE_SECS", "1")];
+    let envs = [("GRAPHMEM_SERVER_IDLE_SECS", "2")];
     assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
     let pid = home.server_pid().unwrap();
     let paths = home.paths();
-    wait_until("the idle server exits", || {
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3500) {
+        let mut client = server::connect(&paths, Some(Duration::from_secs(5)))
+            .expect("a pinged server stays up past the idle limit");
+        client.ping().unwrap();
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    wait_until("the server exits once only hello arrives", || {
+        if let Ok(mut client) = server::connect(&paths, Some(Duration::from_secs(5))) {
+            let _ = client.hello();
+        }
         !paths.pid.exists() && !paths.socket.exists() && !alive(pid)
     });
+}
+
+#[test]
+fn status_and_stop_need_no_data_directory_and_create_no_lock() {
+    let home = Home::new();
+    // Nothing can be created under a read-only parent, so a lock file could not be either.
+    let missing = home.dir.join("missing").join("home");
+    fs::set_permissions(&home.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(args)
+            .env("GRAPHMEM_HOME", &missing)
+            .output()
+            .unwrap()
+    };
+    let status = run(&["server", "status"]);
+    let stopped = run(&["server", "stop"]);
+    fs::set_permissions(&home.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code(&status), 3, "{status:?}");
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert_eq!(stdout(&stopped).trim(), "not running");
+}
+
+#[test]
+fn a_relative_data_directory_works_for_every_command() {
+    let home = Home::new();
+    let parent = home.dir.parent().unwrap().to_owned();
+    let name = home.dir.file_name().unwrap().to_owned();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(args)
+            .current_dir(&parent)
+            .env("GRAPHMEM_HOME", &name)
+            .output()
+            .unwrap()
+    };
+    let started = run(&["server", "start"]);
+    assert_eq!(code(&started), 0, "{started:?}");
+    assert_eq!(code(&run(&["server", "status"])), 0);
+    assert!(home.dir.join("server.pid").exists());
+    assert!(!home.dir.join(&name).exists(), "no nested data directory");
+    assert_eq!(code(&run(&["server", "stop"])), 0);
+}
+
+#[test]
+fn a_full_server_still_answers_control_requests_and_stops() {
+    let home = Home::new();
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    let paths = home.paths();
+    let idle: Vec<_> = (0..16)
+        .map(|_| UnixStream::connect(&paths.socket).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+
+    let mut client = server::connect(&paths, Some(Duration::from_secs(5))).unwrap();
+    client.hello().unwrap();
+    let busy = client.embed(TextKind::Query, &["x"]).unwrap_err();
+    assert!(busy.to_string().contains("busy"), "{busy}");
+    assert_eq!(code(&home.gmem(&["server", "status"])), 0);
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    drop(idle);
+}
+
+#[test]
+fn stop_succeeds_while_a_request_is_in_flight() {
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", hub.local_addr().unwrap().port());
+    let home = Home::new();
+    let envs = [("HF_ENDPOINT", endpoint.as_str())];
+    assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
+
+    let paths = home.paths();
+    let request = thread::spawn(move || {
+        server::connect(&paths, None)
+            .unwrap()
+            .embed(TextKind::Query, &["x"])
+    });
+    // The model download connects to the hub and then waits for it forever.
+    let (_held, _) = hub.accept().unwrap();
+
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert!(stdout(&stopped).starts_with("stopped: pid "));
+    assert!(request.join().unwrap().is_err());
+}
+
+#[test]
+fn concurrent_starts_leave_one_server_and_one_started_report() {
+    let home = Home::new();
+    fs::create_dir_all(&home.dir).unwrap();
+    // Hold the lock so every start is waiting when the first one gets it.
+    let lock = FileLock::exclusive(&home.paths().lock, "test lock").unwrap();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let (dir, exe) = (home.dir.clone(), env!("CARGO_BIN_EXE_gmem"));
+            thread::spawn(move || {
+                Command::new(exe)
+                    .args(["server", "start"])
+                    .env("GRAPHMEM_HOME", dir)
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    drop(lock);
+    let outputs: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    for output in &outputs {
+        assert_eq!(code(output), 0, "{output:?}");
+    }
+    let started = outputs
+        .iter()
+        .filter(|output| stdout(output).starts_with("started: "))
+        .count();
+    assert_eq!(started, 1, "{outputs:?}");
+    let hello = server::connect(&home.paths(), Some(Duration::from_secs(5)))
+        .unwrap()
+        .hello()
+        .unwrap();
+    assert_eq!(Some(hello.pid), home.server_pid());
 }
 
 #[test]
@@ -211,6 +350,12 @@ fn the_protocol_reports_hello_and_survives_bad_frames() {
 
     let (answer, _) = raw_exchange(&home, &frame(r#"{"protocol":99,"op":"ping"}"#));
     assert!(answer.contains("unsupported protocol"), "{answer}");
+    let (answer, _) = raw_exchange(&home, &frame(r#"{"protocol":2,"op":"from_the_future"}"#));
+    assert!(answer.contains("unsupported protocol 2"), "{answer}");
+
+    let texts = vec!["x"; 257];
+    let rejected = client.embed(TextKind::Document, &texts).unwrap_err();
+    assert!(rejected.to_string().contains("at most 256"), "{rejected}");
 
     server::connect(&paths, Some(Duration::from_secs(5)))
         .unwrap()
@@ -260,26 +405,24 @@ fn concurrent_clients_are_all_answered() {
     }
 }
 
-/// Needs a cached model: set GRAPHMEM_EMBEDDING_CACHE_DIR to a cache that
-/// holds the configured one, as the default model is not downloaded here.
+/// Run with `--run-ignored all` and GRAPHMEM_EMBEDDING_CACHE_DIR pointing at a
+/// cache that holds the configured model.
 #[test]
+#[ignore = "needs a cached model: set GRAPHMEM_EMBEDDING_CACHE_DIR"]
 fn served_embeddings_match_the_in_process_embedder() {
-    let Some(cache_dir) = std::env::var_os("GRAPHMEM_EMBEDDING_CACHE_DIR") else {
-        eprintln!("skipped: GRAPHMEM_EMBEDDING_CACHE_DIR is not set");
-        return;
-    };
+    let cache_dir = std::env::var("GRAPHMEM_EMBEDDING_CACHE_DIR")
+        .expect("GRAPHMEM_EMBEDDING_CACHE_DIR names a model cache");
     let home = Home::new();
     let mut config = embedding_config(&home.dir, &ConfigOverrides::default()).unwrap();
     config.backend = "cpu".to_owned();
-    if !ModelCache::new(&config).has_files(&["config.json", "tokenizer.json", "model.safetensors"])
-    {
-        eprintln!(
-            "skipped: the model is not cached in {}",
-            Path::new(&cache_dir).display()
-        );
-        return;
-    }
-    let envs = [("GRAPHMEM_EMBEDDING_BACKEND", "cpu")];
+    assert!(
+        ModelCache::new(&config).has_files(&["config.json", "tokenizer.json", "model.safetensors"]),
+        "the model is not cached in {cache_dir}"
+    );
+    let envs = [
+        ("GRAPHMEM_EMBEDDING_BACKEND", "cpu"),
+        ("GRAPHMEM_EMBEDDING_CACHE_DIR", cache_dir.as_str()),
+    ];
     assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
     let embedder = Embedder::load(&config).unwrap();
     let documents = ["retry queue", "a longer document about transport retries"];
