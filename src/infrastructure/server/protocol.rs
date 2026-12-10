@@ -11,8 +11,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Most texts one `embed` request may carry; clients split larger batches.
 pub const MAX_EMBED_TEXTS: usize = 256;
-/// Upper bound of one embedding value in a JSON reply, comma included.
-pub const JSON_BYTES_PER_VALUE: usize = 14;
+/// Estimate of the most bytes one embedding value takes in a JSON reply,
+/// comma included; only used to refuse requests whose reply cannot fit.
+pub const JSON_BYTES_PER_VALUE: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

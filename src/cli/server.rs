@@ -48,17 +48,13 @@ mod unix {
             .ok_or("the data directory is unknown")?;
         let data_dir = std::path::absolute(data_dir)?;
         let paths = ServerPaths::new(&data_dir);
-        let config = embedding_config(&data_dir, &overrides)?;
-        if !config.enabled && matches!(command, ServerCommand::Start | ServerCommand::Restart) {
-            return Err(crate::cli::invalid(
-                "embeddings are disabled (GRAPHMEM_EMBEDDINGS or [embedding] enabled); the server has nothing to serve",
-            ));
-        }
+        let config = || embedding_config(&data_dir, &overrides);
         match command {
-            ServerCommand::Run => server::run(&paths, config)?,
-            ServerCommand::Start => start(&paths, &config, &overrides)?,
+            ServerCommand::Run => server::run(&paths, config()?)?,
+            ServerCommand::Start => start(&paths, &serving_config(config()?)?, &overrides)?,
             ServerCommand::Stop => stop(&paths)?,
             ServerCommand::Restart => {
+                let config = serving_config(config()?)?;
                 stop(&paths)?;
                 start(&paths, &config, &overrides)?;
             }
@@ -68,6 +64,18 @@ mod unix {
             }
         }
         Ok(())
+    }
+
+    /// The configuration a started server needs; stop and status read none.
+    fn serving_config(
+        config: EmbeddingConfig,
+    ) -> Result<EmbeddingConfig, Box<dyn std::error::Error>> {
+        if !config.enabled {
+            return Err(crate::cli::invalid(
+                "embeddings are disabled (GRAPHMEM_EMBEDDINGS or [embedding] enabled); the server has nothing to serve",
+            ));
+        }
+        Ok(config)
     }
 
     fn describe(hello: &Hello) -> String {

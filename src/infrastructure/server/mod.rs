@@ -13,6 +13,8 @@ use thiserror::Error;
 mod daemon;
 #[cfg(unix)]
 mod lifecycle;
+#[cfg(unix)]
+mod process;
 pub mod protocol;
 #[cfg(unix)]
 mod transport;
@@ -41,6 +43,7 @@ pub enum ServerError {
 
 impl ServerError {
     /// Whether the error means that no server is (any longer) behind the socket.
+    #[cfg(unix)]
     pub(crate) fn server_is_gone(&self) -> bool {
         match self {
             Self::Closed => true,
@@ -54,6 +57,17 @@ impl ServerError {
             ),
             _ => false,
         }
+    }
+}
+
+#[cfg(unix)]
+impl ServerError {
+    /// Whether the socket is missing or refuses, as opposed to hanging up.
+    pub(crate) fn socket_is_dead(&self) -> bool {
+        matches!(self, Self::Io(error) if matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        ))
     }
 }
 

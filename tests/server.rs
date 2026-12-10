@@ -217,6 +217,19 @@ fn status_and_stop_need_no_data_directory_and_create_no_lock() {
 }
 
 #[test]
+fn status_and_stop_ignore_an_invalid_configuration() {
+    let home = Home::new();
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    fs::write(home.dir.join("config.toml"), "[embedding\nmodel = ").unwrap();
+    assert_eq!(code(&home.gmem(&["server", "status"])), 0);
+    assert_ne!(code(&home.gmem(&["server", "start"])), 0);
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert!(stdout(&stopped).starts_with("stopped: pid "));
+    assert_eq!(code(&home.gmem(&["server", "status"])), 3);
+}
+
+#[test]
 fn a_relative_data_directory_works_for_every_command() {
     let home = Home::new();
     let parent = home.dir.parent().unwrap().to_owned();

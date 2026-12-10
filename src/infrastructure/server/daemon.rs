@@ -157,14 +157,15 @@ impl State {
                 let documents: Vec<&str> = texts.iter().map(String::as_str).collect();
                 embedder.embed_documents(&documents)
             }
-        }
-        .map_err(|error| error.to_string())?;
+        };
+        let warnings = embedder.take_truncation_warning();
+        let vectors = vectors.map_err(|error| error.to_string())?;
         if let Some(vector) = vectors.first() {
             self.dimensions.store(vector.len(), Ordering::Relaxed);
         }
         Ok(Embedded {
             vectors,
-            warnings: embedder.take_truncation_warning().into_iter().collect(),
+            warnings: warnings.into_iter().collect(),
         })
     }
 }

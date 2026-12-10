@@ -18,6 +18,7 @@ use crate::infrastructure::{config::EmbeddingConfig, file_lock::FileLock};
 use super::{
     Hello, ServerError, ServerPaths, connect,
     daemon::{install_signal_handlers, serve},
+    process,
     transport::Listener,
 };
 
@@ -42,7 +43,10 @@ pub enum StopOutcome {
 
 enum Probe {
     Running(Hello),
+    /// Nothing listens on the socket (missing or refusing).
     NotRunning,
+    /// Something accepted and then hung up; the pid file must confirm it is dead.
+    Dropped,
 }
 
 /// Asks the socket for `hello`. A missing, refusing or resetting socket means
@@ -51,7 +55,11 @@ enum Probe {
 fn probe(paths: &ServerPaths) -> Result<Probe, ServerError> {
     match connect(paths, Some(PROBE_TIMEOUT)).and_then(|mut client| client.hello()) {
         Ok(hello) => Ok(Probe::Running(hello)),
-        Err(error) if error.server_is_gone() => Ok(Probe::NotRunning),
+        Err(error) if error.server_is_gone() => Ok(if error.socket_is_dead() {
+            Probe::NotRunning
+        } else {
+            Probe::Dropped
+        }),
         Err(error) => Err(error),
     }
 }
@@ -66,6 +74,21 @@ fn remove_if_present(path: &std::path::Path) -> io::Result<()> {
 fn remove_leftovers(paths: &ServerPaths) -> io::Result<()> {
     remove_if_present(&paths.socket)?;
     remove_if_present(&paths.pid)
+}
+
+/// Removes the files of a server that is not running. After a hang-up rather
+/// than a refusal, the pid file must first show that no gmem server is alive.
+fn clear_stale(paths: &ServerPaths, probe: &Probe) -> Result<(), ServerError> {
+    if matches!(probe, Probe::Dropped)
+        && let Some(pid) = read_pid(paths).filter(|&pid| process::alive(pid))
+        && process::is_gmem_server(pid) != Some(false)
+    {
+        return Err(ServerError::Failed(format!(
+            "the server (pid {pid}) closed the connection but is still alive; \
+             not removing its files"
+        )));
+    }
+    Ok(remove_leftovers(paths)?)
 }
 
 fn restrict_data_dir(paths: &ServerPaths) -> io::Result<()> {
@@ -85,8 +108,8 @@ pub fn status(paths: &ServerPaths) -> Result<Option<Hello>, ServerError> {
     let _lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
     match probe(paths)? {
         Probe::Running(hello) => Ok(Some(hello)),
-        Probe::NotRunning => {
-            remove_leftovers(paths)?;
+        other => {
+            clear_stale(paths, &other)?;
             Ok(None)
         }
     }
@@ -115,7 +138,7 @@ pub fn start(
                 hello.model, hello.revision, config.model, config.revision
             )));
         }
-        Probe::NotRunning => remove_leftovers(paths)?,
+        other => clear_stale(paths, &other)?,
     }
     let mut child = spawn(paths, extra_args)?;
     drop(lock);
@@ -200,11 +223,20 @@ pub fn stop(paths: &ServerPaths) -> Result<StopOutcome, ServerError> {
 }
 
 /// The server holds its socket but does not answer: signal the process named
-/// in the pid file, if that pid is alive and is a `gmem server`.
+/// in the pid file, but only if it is alive and verifiably a `gmem server run`.
 fn stop_unresponsive(paths: &ServerPaths, cause: ServerError) -> Result<StopOutcome, ServerError> {
-    let pid = read_pid(paths)
-        .filter(|&pid| pid > 1 && alive(pid) && looks_like_server(pid))
-        .ok_or(cause)?;
+    let Some(pid) = read_pid(paths).filter(|&pid| pid > 1 && process::alive(pid)) else {
+        return Err(cause);
+    };
+    match process::is_gmem_server(pid) {
+        Some(true) => {}
+        Some(false) => return Err(cause),
+        None => {
+            return Err(ServerError::Failed(format!(
+                "{cause}; not signalling pid {pid} because it cannot be verified as a gmem server"
+            )));
+        }
+    }
     terminate(paths, pid)?;
     if !wait_until_gone(paths, STOP_TIMEOUT) {
         return Err(ServerError::Failed(format!(
@@ -230,24 +262,6 @@ fn read_pid(paths: &ServerPaths) -> Option<u32> {
     fs::read_to_string(&paths.pid).ok()?.trim().parse().ok()
 }
 
-fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-fn looks_like_server(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .is_ok_and(|output| {
-            let args = String::from_utf8_lossy(&output.stdout);
-            args.contains("server") && args.contains("run")
-        })
-}
-
 /// Signals only the pid the pid file names. A process that is already gone is
 /// the outcome we wanted.
 fn terminate(paths: &ServerPaths, pid: u32) -> Result<(), ServerError> {
@@ -257,16 +271,8 @@ fn terminate(paths: &ServerPaths, pid: u32) -> Result<(), ServerError> {
             paths.pid.display()
         )));
     }
-    let signalled = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()?
-        .success();
-    if signalled || !alive(pid) {
-        Ok(())
-    } else {
-        Err(ServerError::Failed(format!("could not signal pid {pid}")))
-    }
+    process::terminate(pid)
+        .map_err(|error| ServerError::Failed(format!("could not signal pid {pid}: {error}")))
 }
 
 /// Removes the pid file and socket on exit, but only when they are still ours.
@@ -307,7 +313,7 @@ pub fn run(paths: &ServerPaths, config: EmbeddingConfig) -> Result<(), ServerErr
             hello.pid
         )));
     }
-    remove_leftovers(paths)?;
+    clear_stale(paths, &Probe::NotRunning)?;
     let listener = Listener::bind(&paths.socket)?;
     if let Err(error) = write_pid_file(paths) {
         let _ = remove_leftovers(paths);
