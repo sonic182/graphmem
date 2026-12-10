@@ -19,8 +19,9 @@ use crate::infrastructure::{
 use super::{
     ServerError,
     protocol::{
-        Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-        Request, Response, TextKind, parse_request, read_frame, write_frame,
+        ASSUMED_DIMENSIONS, Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS,
+        MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, TextKind, parse_request, read_frame,
+        write_frame,
     },
     transport::{Listener, Stream},
 };
@@ -38,8 +39,6 @@ const MAX_CONNECTIONS: usize = 16;
 /// Extra connections that may only use hello, ping and shutdown, so a full
 /// server can still be inspected and stopped.
 const CONTROL_RESERVE: usize = 4;
-/// Dimensions assumed for the reply-size estimate until the model has loaded.
-const ASSUMED_DIMENSIONS: usize = 1536;
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 static STOP: AtomicBool = AtomicBool::new(false);

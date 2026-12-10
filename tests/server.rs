@@ -456,3 +456,169 @@ fn served_embeddings_match_the_in_process_embedder() {
         Some(served.vectors[0].len())
     );
 }
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Environment of a CLI call that has embeddings on but no model and no hub.
+fn unavailable_model(home: &Home) -> Vec<(String, String)> {
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", hub.local_addr().unwrap().port());
+    drop(hub);
+    vec![
+        ("HF_ENDPOINT".to_owned(), endpoint),
+        (
+            "GRAPHMEM_EMBEDDING_CACHE_DIR".to_owned(),
+            home.dir.join("models").display().to_string(),
+        ),
+    ]
+}
+
+fn search(home: &Home, envs: &[(String, String)]) -> Output {
+    let envs: Vec<(&str, &str)> = envs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    home.gmem_with(&envs, &["search", "retry"])
+}
+
+fn idle_secs(home: &Home) -> u64 {
+    server::connect(&home.paths(), Some(Duration::from_secs(5)))
+        .unwrap()
+        .hello()
+        .unwrap()
+        .idle_secs
+}
+
+#[test]
+fn a_server_with_another_model_is_reported_once_and_the_command_goes_local() {
+    let home = Home::new();
+    let served = [("GRAPHMEM_EMBEDDING_MODEL", "test/model-one")];
+    assert_eq!(code(&home.gmem_with(&served, &["server", "start"])), 0);
+
+    let mut envs = unavailable_model(&home);
+    envs.push((
+        "GRAPHMEM_EMBEDDING_MODEL".to_owned(),
+        "test/model-two".to_owned(),
+    ));
+    let output = search(&home, &envs);
+
+    assert_eq!(code(&output), 0, "{output:?}");
+    let errors = stderr(&output);
+    assert_eq!(errors.matches("test/model-one@main").count(), 1, "{errors}");
+    assert!(errors.contains("test/model-two@main"), "{errors}");
+    assert!(errors.contains("gmem server restart"), "{errors}");
+    assert!(
+        errors.contains("embedding unavailable; using lexical recall"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn a_server_that_cannot_embed_falls_back_to_the_local_path() {
+    let home = Home::new();
+    let envs = unavailable_model(&home);
+    let served: Vec<(&str, &str)> = envs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(code(&home.gmem_with(&served, &["server", "start"])), 0);
+    std::thread::sleep(Duration::from_secs(2));
+
+    let output = search(&home, &envs);
+
+    assert_eq!(code(&output), 0, "{output:?}");
+    let errors = stderr(&output);
+    assert!(errors.contains("embedding server not used"), "{errors}");
+    assert!(
+        errors.contains("embedding unavailable; using lexical recall"),
+        "{errors}"
+    );
+    assert!(idle_secs(&home) < 2, "the server was not asked to embed");
+}
+
+#[test]
+fn graphmem_server_off_never_contacts_the_server() {
+    let home = Home::new();
+    let mut envs = unavailable_model(&home);
+    let served: Vec<(&str, &str)> = envs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(code(&home.gmem_with(&served, &["server", "start"])), 0);
+    std::thread::sleep(Duration::from_secs(2));
+
+    envs.push(("GRAPHMEM_SERVER".to_owned(), "off".to_owned()));
+    let output = search(&home, &envs);
+
+    assert_eq!(code(&output), 0, "{output:?}");
+    let errors = stderr(&output);
+    assert!(!errors.contains("embedding server"), "{errors}");
+    assert!(
+        errors.contains("embedding unavailable; using lexical recall"),
+        "{errors}"
+    );
+    assert!(idle_secs(&home) >= 2, "the server was contacted");
+}
+
+/// Run with `--run-ignored only` and GRAPHMEM_EMBEDDING_CACHE_DIR pointing at
+/// a cache that holds the configured model.
+#[test]
+#[ignore = "needs a cached model: set GRAPHMEM_EMBEDDING_CACHE_DIR"]
+fn remember_and_search_give_the_same_answers_with_and_without_the_server() {
+    let cache_dir = std::env::var("GRAPHMEM_EMBEDDING_CACHE_DIR")
+        .expect("GRAPHMEM_EMBEDDING_CACHE_DIR names a model cache");
+    let served = Home::new();
+    let local = Home::new();
+    let envs = [
+        ("GRAPHMEM_EMBEDDING_BACKEND", "cpu"),
+        ("GRAPHMEM_EMBEDDING_CACHE_DIR", cache_dir.as_str()),
+    ];
+    assert_eq!(code(&served.gmem_with(&envs, &["server", "start"])), 0);
+    let off = [envs[0], envs[1], ("GRAPHMEM_SERVER", "off")];
+    let long = "retry queue backoff ".repeat(200);
+    let contents = [
+        "the retry queue backs off exponentially",
+        "tokens are cached per session",
+        "a longer note about transport retries and timeouts in the client",
+        long.as_str(),
+    ];
+
+    let mut stderrs = Vec::new();
+    for (home, envs) in [(&served, &envs[..]), (&local, &off[..])] {
+        for content in contents {
+            let output = home.gmem_with(envs, &["remember", content]);
+            assert_eq!(code(&output), 0, "{output:?}");
+            stderrs.push(stderr(&output));
+        }
+    }
+    let (with_server, without) = stderrs.split_at(contents.len());
+    assert_eq!(with_server, without);
+    assert!(with_server[3].contains("token limit"), "{with_server:?}");
+
+    let ranked = |home: &Home, envs: &[(&str, &str)]| {
+        let output = home.gmem_with(envs, &["--format", "json", "search", "retry backoff"]);
+        assert_eq!(code(&output), 0, "{output:?}");
+        assert_eq!(stderr(&output), "");
+        let found: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        found["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| (result["memory"]["id"].clone(), result["score"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let expected = ranked(&local, &off);
+    assert_eq!(expected.len(), contents.len());
+    assert_eq!(ranked(&served, &envs), expected);
+    assert!(
+        server::connect(&served.paths(), Some(Duration::from_secs(5)))
+            .unwrap()
+            .hello()
+            .unwrap()
+            .dimensions
+            .is_some(),
+        "the server never embedded anything"
+    );
+}

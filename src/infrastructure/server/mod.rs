@@ -17,11 +17,15 @@ mod lifecycle;
 mod process;
 pub mod protocol;
 #[cfg(unix)]
+mod remote;
+#[cfg(unix)]
 mod transport;
 
 #[cfg(unix)]
 pub use lifecycle::{StartOutcome, StopOutcome, run, start, status, stop};
 pub use protocol::{Client, Embedded, Hello, PROTOCOL_VERSION, TextKind};
+#[cfg(unix)]
+pub use remote::RemoteEmbedder;
 
 #[derive(Debug, Error)]
 pub enum ServerError {

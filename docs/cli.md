@@ -373,8 +373,10 @@ check yet. `gmem stats` prints the store counts.
 ## `gmem server`
 
 An optional resident process that computes embeddings, so a command does not
-reload the model each time. **The CLI does not use it yet**: a later change
-adds the client that sends embedding work to it. The server holds no data; the
+reload the model each time. Commands that embed (`remember`, `search`,
+`update`, `relate`, `reembed`) use a running server automatically and load the
+model themselves otherwise (see [Using the server](#using-the-server)). The
+server holds no data; the
 database, scopes, locks and the code index stay in the calling process. Output
 is plain text (`--format` is ignored). Linux and macOS only: on Windows the
 commands exit with code 2 and "not supported on Windows yet".
@@ -406,6 +408,36 @@ limit is read from the cached `config.json` (unknown while it is not cached).
 After 5 minutes without an `embed` or `ping` the server exits and removes its
 files. `GRAPHMEM_SERVER_IDLE_SECS` overrides that for tests; it is not a
 supported setting.
+
+### Using the server
+
+A command uses the server only when `server.sock` exists in `$GRAPHMEM_HOME`,
+embeddings are enabled, and the server's `hello` matches this binary: the same
+protocol, gmem version, model and revision. Otherwise it loads the model
+in-process, and the results are the same either way (vectors travel as JSON
+that round-trips `f32` exactly, and the server runs the same embedder). No
+socket, or a stale one, means the in-process path without any message.
+
+- **Mismatch** (another model, revision or gmem version): the command embeds
+  in-process and prints one warning naming both models and suggesting
+  `gmem server restart`.
+- **Lost server** (it hung up, exited or timed out after being used): the
+  request is retried once on a new connection, which is checked again with
+  `hello`; if that fails too, the command embeds in-process for the rest of the
+  process and prints one warning. Idle connections are closed by the server
+  after 5 seconds, so a long-lived process reconnects transparently.
+- **Server-side embed error** (model not cached, server busy, embeddings
+  disabled in its configuration): same fallback and warning; the in-process
+  model then fails or succeeds exactly as it would without a server.
+
+Warnings appear on stderr (and in the `warnings` array of `--format json`
+results) for the commands that report warnings: `remember`, `update` and
+`search`. The server's truncation warnings are reported the same way as the
+in-process ones. A request waits up to 10 minutes for a busy server.
+
+`GRAPHMEM_SERVER=off` never contacts the server (for tests, evaluation and
+debugging). Any other value, or none, means automatic use. The server is never
+started automatically, and on Windows the model always loads in-process.
 
 Protocol (version 1): each message is a frame of a big-endian `u32` byte
 length and a JSON document, at most 8 MiB in either direction. Requests carry

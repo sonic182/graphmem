@@ -27,8 +27,11 @@ use crate::{
         ConfigError, ConfigOverrides, EmbeddingConfig, RetrievalConfig, embedding_config,
         retrieval_config,
     },
-    infrastructure::embedding::{Embedder, EmbeddingError, EmbeddingModel, TokenCounter},
     infrastructure::sqlite::{RecallEvent, VectorSink},
+    infrastructure::{
+        embedding::{EmbeddingError, EmbeddingModel, TokenCounter},
+        embeddings::Embeddings,
+    },
 };
 
 pub type Result<T> = std::result::Result<T, ApplicationError>;
@@ -170,7 +173,7 @@ pub struct MemoryService {
     default_scope: String,
     embedding_config: EmbeddingConfig,
     retrieval_config: RetrievalConfig,
-    embedder: Option<Embedder>,
+    embedder: Option<Embeddings>,
     access_source: AccessSource,
 }
 
@@ -251,7 +254,9 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        let embedder = ensure_embedder(config, embedder, || Embedder::load(config))?;
+        let embedder = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })?;
         let revision = embedder.map(revision_key).unwrap_or_default();
         let mut embed = |documents: &[&str]| -> std::result::Result<_, SemanticError> {
             Ok(embedder.map_or(Ok(Vec::new()), |embedder| {
@@ -259,7 +264,7 @@ impl MemoryService {
             })?)
         };
         let sink = embedder.map(|embedder| VectorSink {
-            model: &embedder.model_name,
+            model: embedder.model_name(),
             revision: &revision,
             embed: &mut embed,
         });
@@ -272,7 +277,7 @@ impl MemoryService {
             &request.relations,
             sink,
         );
-        let warnings = self.take_embedding_warning().into_iter().collect();
+        let warnings = self.take_embedding_warnings();
         let memory = stored?;
         Ok(MemoryWrite {
             scopes: self.database.list_memory_scopes(memory.id)?,
@@ -456,10 +461,11 @@ impl MemoryService {
     /// since the previous call. Embeddings ignore content past the model's
     /// `max_position_embeddings`, capped at `MAX_EMBEDDING_TOKENS`; callers
     /// surface this so a long memory is not mistaken for fully embedded.
-    pub fn take_embedding_warning(&self) -> Option<String> {
+    pub fn take_embedding_warnings(&self) -> Vec<String> {
         self.embedder
             .as_ref()
-            .and_then(Embedder::take_truncation_warning)
+            .map(Embeddings::take_warnings)
+            .unwrap_or_default()
     }
 
     /// Ranks memories for a query. Embedding problems that degrade the result
@@ -480,7 +486,7 @@ impl MemoryService {
         } else {
             self.lexical_search(&request.query, Some(&scopes), request.limit, memory_type)
         };
-        warnings.extend(self.take_embedding_warning());
+        warnings.extend(self.take_embedding_warnings());
         let results =
             self.record_search_accesses(&request.query, &scopes, request.limit, found?)?;
         Ok(RecallResults { results, warnings })
@@ -552,7 +558,9 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        let embedder = match ensure_embedder(config, embedder, || Embedder::load(config)) {
+        let embedder = match ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        }) {
             Ok(Some(embedder)) => embedder,
             Ok(None) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -582,7 +590,7 @@ impl MemoryService {
             ..
         } = self;
         if embedder.is_none() {
-            *embedder = Some(Embedder::load(embedding_config)?);
+            *embedder = Some(Embeddings::load(embedding_config, database.path())?);
         }
         let embedder = embedder.as_ref().expect("embedder just loaded");
 
@@ -728,7 +736,7 @@ impl MemoryService {
         scopes: Option<&[String]>,
     ) -> Result<MemoryWrite> {
         let updated = self.apply_update(id, content, memory_type, importance, scopes);
-        let warnings = self.take_embedding_warning().into_iter().collect();
+        let warnings = self.take_embedding_warnings();
         let memory = updated?;
         Ok(MemoryWrite {
             scopes: self.database.list_memory_scopes(id)?,
@@ -778,7 +786,9 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        let embedder = ensure_embedder(config, embedder, || Embedder::load(config))?;
+        let embedder = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })?;
         let revision = embedder.map(revision_key).unwrap_or_default();
         let mut embed = |documents: &[&str]| -> std::result::Result<_, SemanticError> {
             Ok(embedder.map_or(Ok(Vec::new()), |embedder| {
@@ -786,7 +796,7 @@ impl MemoryService {
             })?)
         };
         let sink = embedder.map(|embedder| VectorSink {
-            model: &embedder.model_name,
+            model: embedder.model_name(),
             revision: &revision,
             embed: &mut embed,
         });
@@ -850,7 +860,9 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        if let Some(embedder) = ensure_embedder(config, embedder, || Embedder::load(config))? {
+        if let Some(embedder) = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })? {
             fill_missing_vectors(
                 database,
                 embedder,
