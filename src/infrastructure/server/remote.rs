@@ -255,7 +255,7 @@ impl RemoteEmbedder {
                 Err(error) if matches!(error, ServerError::Remote(_)) => return Err(error),
                 Err(error) => {
                     link.client = None;
-                    if retried || !error.server_is_gone() {
+                    if retried || !error.connection_lost() {
                         return Err(error);
                     }
                     retried = true;
@@ -271,7 +271,7 @@ impl RemoteEmbedder {
         stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
         let mut client = Client::new(stream);
         let hello = client.hello().map_err(|error| {
-            if error.server_is_gone() {
+            if error.connection_lost() {
                 ServerError::Failed(
                     "the server is busy: it closed the connection during the handshake".to_owned(),
                 )
@@ -527,6 +527,17 @@ mod tests {
         hello.backend = remote.config.backend.clone();
         assert!(remote.check(&hello).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn any_io_failure_but_a_timeout_counts_as_a_lost_connection() {
+        // macOS reports a write to a hung-up Unix socket as EPROTOTYPE (41).
+        assert!(ServerError::Io(io::Error::from_raw_os_error(41)).connection_lost());
+        assert!(ServerError::Io(io::ErrorKind::BrokenPipe.into()).connection_lost());
+        assert!(ServerError::Closed.connection_lost());
+        assert!(!ServerError::Io(io::ErrorKind::TimedOut.into()).connection_lost());
+        assert!(!ServerError::Io(io::ErrorKind::WouldBlock.into()).connection_lost());
+        assert!(!ServerError::Remote("busy".to_owned()).connection_lost());
     }
 
     #[test]
