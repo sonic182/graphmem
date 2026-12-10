@@ -26,11 +26,11 @@ test("packed npm package installs offline with scripts disabled and gives usable
     const marker = path.join(dir, "network.txt");
     const preload = path.join(dir, "no-network.cjs");
     await writeFile(preload, `global.fetch = () => { require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'network'); throw new Error('Unexpected network'); };`);
-    const result = spawnSync(process.execPath, ["--require", preload, path.join(pkg, "scripts/gmem.js"), "mcp"], {
+    const result = spawnSync(process.execPath, ["--require", preload, path.join(pkg, "scripts/gmem.js"), "version"], {
       encoding: "utf8", timeout: 5000, env: { ...process.env, PATH: "" },
     });
     assert.equal(result.status, 1);
-    assert.equal(result.stdout, "", "MCP stdout must not contain setup messages");
+    assert.equal(result.stdout, "", "command stdout must not contain setup messages");
     assert.ok(result.stderr.includes(path.join(pkg, "scripts/npm-install.js")));
     await assert.rejects(readFile(marker), { code: "ENOENT" });
     // Exercise public npm resolution, not a direct file import that bypasses exports.

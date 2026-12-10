@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MCP server (`gmem mcp`) and its `rmcp`, `schemars`, and `tokio`
   dependencies. `gmem` is now CLI-only. Recall-log rows written by the MCP
   server still read as source `mcp`.
+- MCP wiring from the Claude Code, Codex, OpenCode, and pi plugins, the
+  `server.json` MCP Registry entry, and the `mcpName` package field. Plugin
+  guidance and skills now describe the `gmem` CLI, and the
+  `graphmem-mcp-for-dev` skill is renamed `graphmem-for-dev`. Entity and
+  relation writes and `update` are unavailable until the CLI gains them.
 - The `[runtime]` config table and `GRAPHMEM_TOKIO_WORKER_THREADS`; they only
   sized the MCP runtime. An existing `[runtime]` table is ignored.
 

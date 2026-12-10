@@ -1,8 +1,8 @@
 # Symbol kinds and names by language
 
-Use these values for `find_symbol`'s `kind` filter and to read `code_outline`
+Use these values for `gmem code find --kind` and to read `gmem code outline`
 results. `import` is emitted by every language that has imports, and it is
-returned by `find_symbol` only when `kind: "import"` is passed.
+returned by `gmem code find` only when `--kind import` is passed.
 
 | Language | Kinds | Naming notes |
 | --- | --- | --- |
