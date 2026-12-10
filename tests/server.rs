@@ -1,0 +1,458 @@
+#![cfg(unix)]
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::PathBuf,
+    process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use graphmem::infrastructure::{
+    config::{ConfigOverrides, embedding_config},
+    embedding::Embedder,
+    file_lock::FileLock,
+    model_cache::ModelCache,
+    server::{self, PROTOCOL_VERSION, ServerPaths, TextKind},
+};
+
+struct Home {
+    dir: PathBuf,
+}
+
+impl Home {
+    /// Short on purpose: a Unix socket path must stay under about 100 bytes.
+    fn new() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gs{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn paths(&self) -> ServerPaths {
+        ServerPaths::new(&self.dir)
+    }
+
+    fn gmem_with(&self, envs: &[(&str, &str)], args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(args)
+            .env("GRAPHMEM_HOME", &self.dir)
+            .env_remove("GRAPHMEM_EMBEDDING_CACHE_DIR")
+            .envs(envs.iter().copied())
+            .output()
+            .expect("gmem runs")
+    }
+
+    fn gmem(&self, args: &[&str]) -> Output {
+        self.gmem_with(&[], args)
+    }
+
+    fn server_pid(&self) -> Option<u32> {
+        fs::read_to_string(self.dir.join("server.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let pid = self.server_pid();
+        let _ = self.gmem(&["server", "stop"]);
+        if let Some(pid) = pid.filter(|pid| alive(*pid)) {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "timed out: {what}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("gmem exits normally")
+}
+
+fn raw_exchange(home: &Home, bytes: &[u8]) -> (String, bool) {
+    let mut stream = UnixStream::connect(home.paths().socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(bytes).unwrap();
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).unwrap();
+    let mut payload = vec![0u8; u32::from_be_bytes(header) as usize];
+    stream.read_exact(&mut payload).unwrap();
+    let mut rest = Vec::new();
+    let closed = stream.read_to_end(&mut rest).is_ok_and(|_| rest.is_empty());
+    (String::from_utf8(payload).unwrap(), closed)
+}
+
+fn frame(json: &str) -> Vec<u8> {
+    let mut bytes = (json.len() as u32).to_be_bytes().to_vec();
+    bytes.extend_from_slice(json.as_bytes());
+    bytes
+}
+
+#[test]
+fn start_status_and_stop_manage_the_server_files() {
+    let home = Home::new();
+    let paths = home.paths();
+
+    assert_eq!(code(&home.gmem(&["server", "status"])), 3);
+
+    let started = home.gmem(&["server", "start"]);
+    assert_eq!(code(&started), 0, "{started:?}");
+    assert!(stdout(&started).starts_with("started: pid "));
+    let pid = home.server_pid().expect("pid file is written");
+    for path in [&paths.pid, &paths.socket] {
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{}", path.display());
+    }
+
+    let status = home.gmem(&["server", "status"]);
+    assert_eq!(code(&status), 0);
+    assert!(stdout(&status).contains(&format!("pid: {pid}")));
+
+    let again = home.gmem(&["server", "start"]);
+    assert_eq!(code(&again), 0);
+    assert!(stdout(&again).starts_with("already running: "));
+    assert_eq!(home.server_pid(), Some(pid));
+
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert_eq!(code(&home.gmem(&["server", "status"])), 3);
+    assert!(!paths.pid.exists() && !paths.socket.exists());
+    wait_until("the server process exits", || !alive(pid));
+    assert_eq!(code(&home.gmem(&["server", "stop"])), 0);
+}
+
+#[test]
+fn start_replaces_the_files_of_a_dead_server() {
+    let home = Home::new();
+    let paths = home.paths();
+    let mut child = Command::new("true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    fs::write(&paths.pid, format!("{dead_pid}\n")).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&paths.socket).unwrap());
+    assert!(paths.socket.exists());
+
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    let pid = home.server_pid().unwrap();
+    assert_ne!(pid, dead_pid);
+    assert!(alive(pid));
+    assert_eq!(code(&home.gmem(&["server", "status"])), 0);
+}
+
+#[test]
+fn ping_defers_the_idle_exit_but_hello_does_not() {
+    let home = Home::new();
+    let envs = [("GRAPHMEM_SERVER_IDLE_SECS", "2")];
+    assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
+    let pid = home.server_pid().unwrap();
+    let paths = home.paths();
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3500) {
+        let mut client = server::connect(&paths, Some(Duration::from_secs(5)))
+            .expect("a pinged server stays up past the idle limit");
+        client.ping().unwrap();
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    wait_until("the server exits once only hello arrives", || {
+        if let Ok(mut client) = server::connect(&paths, Some(Duration::from_secs(5))) {
+            let _ = client.hello();
+        }
+        !paths.pid.exists() && !paths.socket.exists() && !alive(pid)
+    });
+}
+
+#[test]
+fn status_and_stop_need_no_data_directory_and_create_no_lock() {
+    let home = Home::new();
+    // Nothing can be created under a read-only parent, so a lock file could not be either.
+    let missing = home.dir.join("missing").join("home");
+    fs::set_permissions(&home.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(args)
+            .env("GRAPHMEM_HOME", &missing)
+            .output()
+            .unwrap()
+    };
+    let status = run(&["server", "status"]);
+    let stopped = run(&["server", "stop"]);
+    fs::set_permissions(&home.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code(&status), 3, "{status:?}");
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert_eq!(stdout(&stopped).trim(), "not running");
+}
+
+#[test]
+fn status_and_stop_ignore_an_invalid_configuration() {
+    let home = Home::new();
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    fs::write(home.dir.join("config.toml"), "[embedding\nmodel = ").unwrap();
+    assert_eq!(code(&home.gmem(&["server", "status"])), 0);
+    assert_ne!(code(&home.gmem(&["server", "start"])), 0);
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert!(stdout(&stopped).starts_with("stopped: pid "));
+    assert_eq!(code(&home.gmem(&["server", "status"])), 3);
+}
+
+#[test]
+fn a_relative_data_directory_works_for_every_command() {
+    let home = Home::new();
+    let parent = home.dir.parent().unwrap().to_owned();
+    let name = home.dir.file_name().unwrap().to_owned();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(args)
+            .current_dir(&parent)
+            .env("GRAPHMEM_HOME", &name)
+            .output()
+            .unwrap()
+    };
+    let started = run(&["server", "start"]);
+    assert_eq!(code(&started), 0, "{started:?}");
+    assert_eq!(code(&run(&["server", "status"])), 0);
+    assert!(home.dir.join("server.pid").exists());
+    assert!(!home.dir.join(&name).exists(), "no nested data directory");
+    assert_eq!(code(&run(&["server", "stop"])), 0);
+}
+
+#[test]
+fn a_full_server_still_answers_control_requests_and_stops() {
+    let home = Home::new();
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    let paths = home.paths();
+    let idle: Vec<_> = (0..16)
+        .map(|_| UnixStream::connect(&paths.socket).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+
+    let mut client = server::connect(&paths, Some(Duration::from_secs(5))).unwrap();
+    client.hello().unwrap();
+    let busy = client.embed(TextKind::Query, &["x"]).unwrap_err();
+    assert!(busy.to_string().contains("busy"), "{busy}");
+    assert_eq!(code(&home.gmem(&["server", "status"])), 0);
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    drop(idle);
+}
+
+#[test]
+fn stop_succeeds_while_a_request_is_in_flight() {
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://127.0.0.1:{}", hub.local_addr().unwrap().port());
+    let home = Home::new();
+    let envs = [("HF_ENDPOINT", endpoint.as_str())];
+    assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
+
+    let paths = home.paths();
+    let request = thread::spawn(move || {
+        server::connect(&paths, None)
+            .unwrap()
+            .embed(TextKind::Query, &["x"])
+    });
+    // The model download connects to the hub and then waits for it forever.
+    let (_held, _) = hub.accept().unwrap();
+
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert!(stdout(&stopped).starts_with("stopped: pid "));
+    assert!(request.join().unwrap().is_err());
+}
+
+#[test]
+fn concurrent_starts_leave_one_server_and_one_started_report() {
+    let home = Home::new();
+    fs::create_dir_all(&home.dir).unwrap();
+    // Hold the lock so every start is waiting when the first one gets it.
+    let lock = FileLock::exclusive(&home.paths().lock, "test lock").unwrap();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let (dir, exe) = (home.dir.clone(), env!("CARGO_BIN_EXE_gmem"));
+            thread::spawn(move || {
+                Command::new(exe)
+                    .args(["server", "start"])
+                    .env("GRAPHMEM_HOME", dir)
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    drop(lock);
+    let outputs: Vec<_> = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect();
+    for output in &outputs {
+        assert_eq!(code(output), 0, "{output:?}");
+    }
+    let started = outputs
+        .iter()
+        .filter(|output| stdout(output).starts_with("started: "))
+        .count();
+    assert_eq!(started, 1, "{outputs:?}");
+    let hello = server::connect(&home.paths(), Some(Duration::from_secs(5)))
+        .unwrap()
+        .hello()
+        .unwrap();
+    assert_eq!(Some(hello.pid), home.server_pid());
+}
+
+#[test]
+fn the_protocol_reports_hello_and_survives_bad_frames() {
+    let home = Home::new();
+    let envs = [("GRAPHMEM_EMBEDDING_MODEL", "test/model-one")];
+    assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
+    let paths = home.paths();
+
+    let mut client = server::connect(&paths, Some(Duration::from_secs(5))).unwrap();
+    let hello = client.hello().unwrap();
+    assert_eq!(hello.protocol, PROTOCOL_VERSION);
+    assert_eq!(hello.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(hello.pid, home.server_pid().unwrap());
+    assert_eq!(hello.model, "test/model-one");
+    assert_eq!(hello.revision, "main");
+    assert_eq!(hello.dimensions, None);
+    assert_eq!(hello.token_limit, None);
+
+    let oversized = ((8 * 1024 * 1024 + 1) as u32).to_be_bytes();
+    let (answer, closed) = raw_exchange(&home, &oversized);
+    assert!(
+        answer.contains(r#""type":"error""#) && answer.contains("exceeds"),
+        "{answer}"
+    );
+    assert!(closed);
+
+    let (answer, closed) = raw_exchange(&home, &frame(r#"{"protocol":1,"op":"explode"}"#));
+    assert!(answer.contains(r#""type":"error""#), "{answer}");
+    assert!(closed);
+
+    let (answer, _) = raw_exchange(&home, &frame(r#"{"protocol":99,"op":"ping"}"#));
+    assert!(answer.contains("unsupported protocol"), "{answer}");
+    let (answer, _) = raw_exchange(&home, &frame(r#"{"protocol":2,"op":"from_the_future"}"#));
+    assert!(answer.contains("unsupported protocol 2"), "{answer}");
+
+    let texts = vec!["x"; 257];
+    let rejected = client.embed(TextKind::Document, &texts).unwrap_err();
+    assert!(rejected.to_string().contains("at most 256"), "{rejected}");
+
+    server::connect(&paths, Some(Duration::from_secs(5)))
+        .unwrap()
+        .ping()
+        .unwrap();
+}
+
+#[test]
+fn restart_picks_up_a_changed_model() {
+    let home = Home::new();
+    let one = [("GRAPHMEM_EMBEDDING_MODEL", "test/model-one")];
+    let two = [("GRAPHMEM_EMBEDDING_MODEL", "test/model-two")];
+    assert_eq!(code(&home.gmem_with(&one, &["server", "start"])), 0);
+
+    let refused = home.gmem_with(&two, &["server", "start"]);
+    assert_eq!(code(&refused), 1);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("gmem server restart"));
+
+    let restarted = home.gmem_with(&two, &["server", "restart"]);
+    assert_eq!(code(&restarted), 0, "{restarted:?}");
+    let hello = server::connect(&home.paths(), Some(Duration::from_secs(5)))
+        .unwrap()
+        .hello()
+        .unwrap();
+    assert_eq!(hello.model, "test/model-two");
+}
+
+#[test]
+fn concurrent_clients_are_all_answered() {
+    let home = Home::new();
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    let paths = home.paths();
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let paths = paths.clone();
+            thread::spawn(move || {
+                let mut client = server::connect(&paths, Some(Duration::from_secs(10))).unwrap();
+                for _ in 0..20 {
+                    client.ping().unwrap();
+                    client.hello().unwrap();
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+/// Run with `--run-ignored all` and GRAPHMEM_EMBEDDING_CACHE_DIR pointing at a
+/// cache that holds the configured model.
+#[test]
+#[ignore = "needs a cached model: set GRAPHMEM_EMBEDDING_CACHE_DIR"]
+fn served_embeddings_match_the_in_process_embedder() {
+    let cache_dir = std::env::var("GRAPHMEM_EMBEDDING_CACHE_DIR")
+        .expect("GRAPHMEM_EMBEDDING_CACHE_DIR names a model cache");
+    let home = Home::new();
+    let mut config = embedding_config(&home.dir, &ConfigOverrides::default()).unwrap();
+    config.backend = "cpu".to_owned();
+    assert!(
+        ModelCache::new(&config).has_files(&["config.json", "tokenizer.json", "model.safetensors"]),
+        "the model is not cached in {cache_dir}"
+    );
+    let envs = [
+        ("GRAPHMEM_EMBEDDING_BACKEND", "cpu"),
+        ("GRAPHMEM_EMBEDDING_CACHE_DIR", cache_dir.as_str()),
+    ];
+    assert_eq!(code(&home.gmem_with(&envs, &["server", "start"])), 0);
+    let embedder = Embedder::load(&config).unwrap();
+    let documents = ["retry queue", "a longer document about transport retries"];
+
+    let mut client = server::connect(&home.paths(), None).unwrap();
+    let served = client.embed(TextKind::Document, &documents).unwrap();
+    assert_eq!(
+        served.vectors,
+        embedder.embed_documents(&documents).unwrap()
+    );
+    let query = client.embed(TextKind::Query, &["where is retry"]).unwrap();
+    assert_eq!(
+        query.vectors,
+        vec![embedder.embed_query("where is retry").unwrap()]
+    );
+    assert_eq!(
+        client.hello().unwrap().dimensions,
+        Some(served.vectors[0].len())
+    );
+}
