@@ -1,10 +1,7 @@
-#![cfg(unix)]
-
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::PathBuf,
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
@@ -17,7 +14,7 @@ use graphmem::infrastructure::{
     embedding::Embedder,
     file_lock::FileLock,
     model_cache::ModelCache,
-    server::{self, PROTOCOL_VERSION, ServerPaths, TextKind},
+    server::{self, Kind, PROTOCOL_VERSION, ServerInfo, ServerPaths, TextKind},
 };
 
 struct Home {
@@ -52,12 +49,12 @@ impl Home {
         self.gmem_with(&[], args)
     }
 
+    fn info(&self) -> Option<ServerInfo> {
+        ServerInfo::read(&self.paths()).ok()
+    }
+
     fn server_pid(&self) -> Option<u32> {
-        fs::read_to_string(self.dir.join("server.pid"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        self.info().map(|info| info.pid)
     }
 }
 
@@ -65,19 +62,41 @@ impl Drop for Home {
     fn drop(&mut self) {
         let pid = self.server_pid();
         let _ = self.gmem(&["server", "stop"]);
-        if let Some(pid) = pid.filter(|pid| alive(*pid)) {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
+        if let Some(pid) = pid.filter(|pid| *pid > 1 && alive(*pid)) {
+            kill(pid);
         }
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn kill(pid: u32) {
+    let _ = Command::new("kill").arg(pid.to_string()).status();
+}
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    let listing = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .expect("tasklist runs");
+    String::from_utf8_lossy(&listing.stdout).contains(&format!("\"{pid}\""))
+}
+
+#[cfg(windows)]
+fn kill(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -100,10 +119,8 @@ fn code(output: &Output) -> i32 {
 }
 
 fn raw_exchange(home: &Home, bytes: &[u8]) -> (String, bool) {
-    let mut stream = UnixStream::connect(home.paths().socket).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut client = server::connect(&home.paths(), Some(Duration::from_secs(5))).unwrap();
+    let stream = client.stream_mut();
     stream.write_all(bytes).unwrap();
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).unwrap();
@@ -130,8 +147,22 @@ fn start_status_and_stop_manage_the_server_files() {
     let started = home.gmem(&["server", "start"]);
     assert_eq!(code(&started), 0, "{started:?}");
     assert!(stdout(&started).starts_with("started: pid "));
-    let pid = home.server_pid().expect("pid file is written");
-    for path in [&paths.pid, &paths.socket] {
+    let info = home.info().expect("server.json is written");
+    let pid = info.pid;
+    assert_eq!(info.protocol, PROTOCOL_VERSION);
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert!(info.started_at > 1_700_000_000, "{info:?}");
+    assert!(!paths.dir.join("server.json.tmp").exists());
+    if cfg!(unix) {
+        assert_eq!(info.transport, Kind::Unix);
+        assert_eq!(info.endpoint, paths.socket.to_string_lossy());
+        assert_eq!(info.token, None);
+    } else {
+        assert_eq!(info.transport, Kind::Tcp);
+    }
+    #[cfg(unix)]
+    for path in [&paths.info, &paths.socket] {
+        use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{}", path.display());
     }
@@ -139,6 +170,9 @@ fn start_status_and_stop_manage_the_server_files() {
     let status = home.gmem(&["server", "status"]);
     assert_eq!(code(&status), 0);
     assert!(stdout(&status).contains(&format!("pid: {pid}")));
+    assert!(stdout(&status).contains(&format!("transport: {}", info.transport)));
+    assert!(stdout(&status).contains(&format!("endpoint: {}", info.endpoint)));
+    assert!(!stdout(&status).contains("token"));
     assert!(stdout(&status).contains("backend: auto"));
 
     let again = home.gmem(&["server", "start"]);
@@ -149,7 +183,7 @@ fn start_status_and_stop_manage_the_server_files() {
     let stopped = home.gmem(&["server", "stop"]);
     assert_eq!(code(&stopped), 0, "{stopped:?}");
     assert_eq!(code(&home.gmem(&["server", "status"])), 3);
-    assert!(!paths.pid.exists() && !paths.socket.exists());
+    assert!(!paths.info.exists() && !paths.socket.exists());
     wait_until("the server process exits", || !alive(pid));
     assert_eq!(code(&home.gmem(&["server", "stop"])), 0);
 }
@@ -158,17 +192,38 @@ fn start_status_and_stop_manage_the_server_files() {
 fn start_replaces_the_files_of_a_dead_server() {
     let home = Home::new();
     let paths = home.paths();
-    let mut child = Command::new("true").spawn().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gmem"))
+        .arg("--help")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
     let dead_pid = child.id();
     child.wait().unwrap();
-    fs::write(&paths.pid, format!("{dead_pid}\n")).unwrap();
-    drop(std::os::unix::net::UnixListener::bind(&paths.socket).unwrap());
-    assert!(paths.socket.exists());
+    let closed_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    ServerInfo::new(
+        dead_pid,
+        PROTOCOL_VERSION,
+        Kind::Tcp,
+        format!("127.0.0.1:{closed_port}"),
+        Some("stale".to_owned()),
+    )
+    .write(&paths)
+    .unwrap();
+    #[cfg(unix)]
+    {
+        drop(std::os::unix::net::UnixListener::bind(&paths.socket).unwrap());
+        assert!(paths.socket.exists());
+    }
 
     assert_eq!(code(&home.gmem(&["server", "start"])), 0);
     let pid = home.server_pid().unwrap();
     assert_ne!(pid, dead_pid);
     assert!(alive(pid));
+    assert_ne!(home.info().unwrap().token.as_deref(), Some("stale"));
     assert_eq!(code(&home.gmem(&["server", "status"])), 0);
 }
 
@@ -192,12 +247,15 @@ fn ping_defers_the_idle_exit_but_hello_does_not() {
         if let Ok(mut client) = server::connect(&paths, Some(Duration::from_secs(5))) {
             let _ = client.hello();
         }
-        !paths.pid.exists() && !paths.socket.exists() && !alive(pid)
+        !paths.info.exists() && !paths.socket.exists() && !alive(pid)
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn status_and_stop_need_no_data_directory_and_create_no_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = Home::new();
     // Nothing can be created under a read-only parent, so a lock file could not be either.
     let missing = home.dir.join("missing").join("home");
@@ -246,7 +304,7 @@ fn a_relative_data_directory_works_for_every_command() {
     let started = run(&["server", "start"]);
     assert_eq!(code(&started), 0, "{started:?}");
     assert_eq!(code(&run(&["server", "status"])), 0);
-    assert!(home.dir.join("server.pid").exists());
+    assert!(home.dir.join("server.json").exists());
     assert!(!home.dir.join(&name).exists(), "no nested data directory");
     assert_eq!(code(&run(&["server", "stop"])), 0);
 }
@@ -257,7 +315,7 @@ fn a_full_server_still_answers_control_requests_and_stops() {
     assert_eq!(code(&home.gmem(&["server", "start"])), 0);
     let paths = home.paths();
     let idle: Vec<_> = (0..16)
-        .map(|_| UnixStream::connect(&paths.socket).unwrap())
+        .map(|_| server::connect(&paths, Some(Duration::from_secs(5))).unwrap())
         .collect();
     thread::sleep(Duration::from_millis(200));
 
@@ -375,6 +433,59 @@ fn the_protocol_reports_hello_and_survives_bad_frames() {
         .unwrap()
         .ping()
         .unwrap();
+}
+
+#[test]
+fn a_tcp_server_publishes_a_token_and_demands_it_in_hello() {
+    let home = Home::new();
+    let tcp = [("GRAPHMEM_SERVER_TRANSPORT", "tcp")];
+    let started = home.gmem_with(&tcp, &["server", "start"]);
+    assert_eq!(code(&started), 0, "{started:?}");
+
+    let info = home.info().expect("server.json is written");
+    assert_eq!(info.transport, Kind::Tcp);
+    assert!(info.endpoint.starts_with("127.0.0.1:"), "{}", info.endpoint);
+    let token = info.token.clone().expect("a tcp server publishes a token");
+    assert_eq!(token.len(), 64);
+    assert!(!home.paths().socket.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&home.paths().info)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let status = home.gmem(&["server", "status"]);
+    assert_eq!(code(&status), 0, "{status:?}");
+    assert!(stdout(&status).contains("transport: tcp"));
+    assert!(!stdout(&status).contains(&token));
+
+    let hello = |token: Option<&str>| {
+        let body = token.map_or_else(
+            || r#"{"protocol":1,"op":"hello"}"#.to_owned(),
+            |token| format!(r#"{{"protocol":1,"op":"hello","token":"{token}"}}"#),
+        );
+        frame(&body)
+    };
+    for wrong in [None, Some("wrong"), Some(&token[..63])] {
+        let (answer, closed) = raw_exchange(&home, &hello(wrong));
+        assert!(answer.contains(r#""type":"error""#), "{answer}");
+        assert!(!answer.contains(r#""pid""#), "{answer}");
+        assert!(closed);
+    }
+    let (answer, closed) = raw_exchange(&home, &frame(r#"{"protocol":1,"op":"ping"}"#));
+    assert!(answer.contains("authentication required"), "{answer}");
+    assert!(closed);
+
+    let paths = home.paths();
+    let mut client = server::connect(&paths, Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(client.hello().unwrap().pid, info.pid);
+    client.ping().unwrap();
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert!(!paths.info.exists());
 }
 
 #[test]
@@ -641,10 +752,18 @@ fn fake_server(
     served: Option<std::sync::Arc<AtomicUsize>>,
 ) -> std::sync::mpsc::Receiver<()> {
     use graphmem::infrastructure::server::{Hello, protocol};
-    use std::os::unix::net::UnixListener;
 
     let config = embedding_config(&home.dir, &ConfigOverrides::default()).unwrap();
-    let listener = UnixListener::bind(home.paths().socket).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    ServerInfo::new(
+        0,
+        PROTOCOL_VERSION,
+        Kind::Tcp,
+        listener.local_addr().unwrap().to_string(),
+        Some("fake".to_owned()),
+    )
+    .write(&home.paths())
+    .unwrap();
     let (asked, embeds) = std::sync::mpsc::channel();
     let backend = backend.to_owned();
     thread::spawn(move || {

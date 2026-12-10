@@ -378,28 +378,72 @@ reload the model each time. Commands that embed (`remember`, `search`,
 model themselves otherwise (see [Using the server](#using-the-server)). The
 server holds no data; the
 database, scopes, locks and the code index stay in the calling process. Output
-is plain text (`--format` is ignored). Linux and macOS only: on Windows the
-commands exit with code 2 and "not supported on Windows yet".
+is plain text (`--format` is ignored). On Linux and macOS the server listens
+on a Unix domain socket; on Windows it listens on TCP at 127.0.0.1 (an
+ephemeral port) and requires a token (see [Files and transport](#files-and-transport)).
 
 | Command | Effect |
 | --- | --- |
 | `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running and usable by this configuration: prints `already running: ...` and exits 0. Running with a different model, revision, backend or gmem version, which commands would refuse to use: exits 1, asking for `restart`. Other changed settings (batch size, cache directory) are not compared and need `restart`. Exits 2 when embeddings are disabled. |
-| `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not. Exits 0 when nothing runs. |
+| `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not (on Windows it only reports the pid, see below). Exits 0 when nothing runs. |
 | `gmem server restart` | `stop`, then `start`. This is how a changed model or `config.toml` takes effect. |
-| `gmem server status` | Prints pid, socket, model, backend, dimensions, uptime and idle seconds; exit 3 if no server runs. |
-| `gmem server run` | Runs in the foreground (systemd, launchd, debugging); stops on SIGTERM or Ctrl-C. Fails if a server already runs. |
+| `gmem server status` | Prints pid, transport, endpoint, model, backend, dimensions, uptime and idle seconds; exit 3 if no server runs. |
+| `gmem server run` | Runs in the foreground (systemd, launchd, debugging); stops on SIGTERM or Ctrl-C (also when its console closes, on Windows). Fails if a server already runs. |
 
-Files in `$GRAPHMEM_HOME` (default `~/.graphmem`): `server.pid`, `server.sock`
-(Unix domain socket), `server.lock`, and `server.log`, which receives the
-detached server's stdout and stderr. The data directory is made `0700` and the
-pid file and socket `0600`. The pid file is trusted only after the socket
-answers a `hello`; a dead pid or a refused connection is a stale server, and
-`start` replaces its files. The server reads its model and backend from the
-same environment variables and `config.toml` as other commands; `start` passes
-`--embedding-batch-size` on to the server. The socket path must fit the
-operating system's limit (about 100 bytes), so keep `GRAPHMEM_HOME` short;
-`start` and `run` fail with a clear message otherwise. A relative
-`GRAPHMEM_HOME` is resolved against the working directory of the command.
+### Files and transport
+
+Files in `$GRAPHMEM_HOME` (default `~/.graphmem`): `server.json`, `server.sock`
+(Unix domain socket, Linux and macOS only), `server.lock`, and `server.log`,
+which receives the detached server's stdout and stderr. On Unix the data
+directory is made `0700` and `server.json` and the socket `0600`.
+
+`server.json` is written (to a temporary file that is renamed into place) once
+the server listens, and removed when it exits. Commands read it to find the
+server; it is trusted only after the server it names answers a `hello`, so a
+dead pid or a refused connection is a stale server and `start` replaces its
+files. There is no `server.pid`.
+
+```json
+{
+  "pid": 4242,
+  "protocol": 1,
+  "version": "0.19.0",
+  "transport": "tcp",
+  "endpoint": "127.0.0.1:50321",
+  "token": "<64 hex characters>",
+  "started_at": 1796909615
+}
+```
+
+`transport` is `unix` (`endpoint` is the socket path, no `token`) or `tcp`
+(`endpoint` is `127.0.0.1:<port>`; `token` is 32 random bytes from the
+operating system, new for every server start); `started_at` is seconds since
+the Unix epoch. The token is the credential for the TCP transport, so keep the
+file private: `status` never prints it.
+
+On Windows the transport is TCP on 127.0.0.1 with an ephemeral port. The first
+request on every connection must be a `hello` carrying the token
+(`{"op":"hello","token":"..."}`); it is compared in constant time, and a
+missing or wrong token gets an error frame and the connection is closed. The
+`gmem` client sends it on its own. Unix connections need no token (the socket
+is `0600`), and a token sent there is ignored. `GRAPHMEM_SERVER_TRANSPORT=tcp`
+makes a Unix server listen on TCP as well, so the token path can be tested on
+Linux and macOS; it is a testing knob, not a supported setting.
+
+On Windows `start` runs the server detached (no console window, no Ctrl-C from
+the parent's console) and `stop` uses the `shutdown` request. Windows has no
+signal to ask a process to stop, and gmem does not kill a process it could not
+talk to: if the server does not answer, `stop` reports its pid and suggests
+`taskkill /PID <pid>`. A server that crashed leaves a `server.json` whose port
+refuses connections; Windows can take a few seconds to report that, after which
+the files are replaced like any stale server's.
+
+The server reads its model and backend from the same environment variables and
+`config.toml` as other commands; `start` passes `--embedding-batch-size` on to
+the server. A Unix socket path must fit the operating system's limit (about
+100 bytes), so keep `GRAPHMEM_HOME` short there; `start` and `run` fail with a
+clear message otherwise. A relative `GRAPHMEM_HOME` is resolved against the
+working directory of the command.
 
 The server loads the model on the first `embed` request, not at startup, and
 keeps it until it exits. `hello` therefore reports the configured model without
@@ -411,7 +455,7 @@ supported setting.
 
 ### Using the server
 
-A command uses the server only when `server.sock` exists in `$GRAPHMEM_HOME`,
+A command uses the server only when `server.json` exists in `$GRAPHMEM_HOME`,
 embeddings are enabled, and the server's `hello` matches this binary: the same
 protocol, gmem version, backend (`cpu`, `cuda` or `auto`), model and revision.
 Otherwise it loads the model in-process. Vectors travel as JSON that round-trips
@@ -419,7 +463,7 @@ Otherwise it loads the model in-process. Vectors travel as JSON that round-trips
 the results are the same either way; settings that are not compared still
 belong to whoever computes the vectors, and with a server the server's batch
 size applies (`--embedding-batch-size` and `GRAPHMEM_EMBEDDING_BATCH_SIZE` are
-ignored by the client). No socket, or a stale one, means the in-process path
+ignored by the client). No `server.json`, or a stale one, means the in-process path
 without any message.
 
 `remember` and `update` embed before they open their database transaction, so
@@ -430,7 +474,7 @@ a slow or stalled server never holds the database write lock.
   `gmem server restart`.
 - **Lost server** (it hung up, exited or timed out after being used): the
   request is retried once on a new connection, which is checked again with
-  `hello`. A server that is gone (no socket, or refusing) is silent; any other
+  `hello`. A server that is gone (no `server.json`, or refusing) is silent; any other
   failure prints one warning.
 - **Server-side embed error** (model not cached, server busy, embeddings
   disabled in its configuration): one warning; the in-process model then fails
@@ -452,13 +496,13 @@ falls back. Replies with empty vectors, vectors of different lengths, or of a
 length other than the reported one are not trusted and fall back the same way.
 
 A process picks the server once, when it first needs the model: one that starts
-while no `server.sock` exists embeds in-process for its whole life, even if a
+while no `server.json` exists embeds in-process for its whole life, even if a
 server starts later (start the server first, or restart the process). The
 back-off above only applies to processes that began with a server.
 
 `GRAPHMEM_SERVER=off` never contacts the server (for tests, evaluation and
 debugging). Any other value, or none, means automatic use. The server is never
-started automatically, and on Windows the model always loads in-process.
+started automatically.
 
 Protocol (version 1): each message is a frame of a big-endian `u32` byte
 length and a JSON document, at most 8 MiB in either direction. Requests carry
@@ -466,7 +510,7 @@ length and a JSON document, at most 8 MiB in either direction. Requests carry
 
 | Request | Response |
 | --- | --- |
-| `{"op":"hello"}` | `{"type":"hello","protocol","version","pid","model","revision","backend","dimensions","token_limit","uptime_secs","idle_secs"}` |
+| `{"op":"hello","token"?}` | `{"type":"hello","protocol","version","pid","model","revision","backend","dimensions","token_limit","uptime_secs","idle_secs"}` |
 | `{"op":"embed","kind":"query"\|"document","texts":[...]}` | `{"type":"embedded","vectors":[[...]],"warnings":[...]}` |
 | `{"op":"ping"}` | `{"type":"pong"}` |
 | `{"op":"shutdown"}` | `{"type":"shutting_down"}` |

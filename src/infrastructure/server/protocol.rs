@@ -25,10 +25,22 @@ pub enum TextKind {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(
+    tag = "op",
+    rename_all = "snake_case",
+    bound(deserialize = "S: Deserialize<'de>")
+)]
 pub enum Request<S = String> {
-    Hello,
-    Embed { kind: TextKind, texts: Vec<S> },
+    /// A TCP server requires the first request of a connection to be a
+    /// `hello` carrying its token.
+    Hello {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<S>,
+    },
+    Embed {
+        kind: TextKind,
+        texts: Vec<S>,
+    },
     Ping,
     Shutdown,
 }
@@ -129,15 +141,31 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError
 /// A blocking client over one connection; requests are answered in order.
 pub struct Client<S: Read + Write> {
     stream: S,
+    token: Option<String>,
+    said_hello: bool,
 }
 
 impl<S: Read + Write> Client<S> {
     pub fn new(stream: S) -> Self {
-        Self { stream }
+        Self::with_token(stream, None)
+    }
+
+    /// With a `token`, the first request that is not a `hello` is preceded by
+    /// one, which is how a TCP server is told who is asking.
+    pub fn with_token(stream: S, token: Option<String>) -> Self {
+        Self {
+            stream,
+            token,
+            said_hello: false,
+        }
     }
 
     pub fn stream(&self) -> &S {
         &self.stream
+    }
+
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
     }
 
     fn call(&mut self, request: Request<&str>) -> Result<Response, ServerError> {
@@ -158,13 +186,27 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn hello(&mut self) -> Result<Hello, ServerError> {
-        match self.call(Request::Hello)? {
-            Response::Hello(hello) => Ok(hello),
+        let token = self.token.clone();
+        match self.call(Request::Hello {
+            token: token.as_deref(),
+        })? {
+            Response::Hello(hello) => {
+                self.said_hello = true;
+                Ok(hello)
+            }
             other => Err(unexpected("hello", &other)),
         }
     }
 
+    fn greet_if_needed(&mut self) -> Result<(), ServerError> {
+        if self.token.is_some() && !self.said_hello {
+            self.hello()?;
+        }
+        Ok(())
+    }
+
     pub fn ping(&mut self) -> Result<(), ServerError> {
+        self.greet_if_needed()?;
         match self.call(Request::Ping)? {
             Response::Pong => Ok(()),
             other => Err(unexpected("ping", &other)),
@@ -172,6 +214,7 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn embed(&mut self, kind: TextKind, texts: &[&str]) -> Result<Embedded, ServerError> {
+        self.greet_if_needed()?;
         match self.call(Request::Embed {
             kind,
             texts: texts.to_vec(),
@@ -182,6 +225,7 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn shutdown(&mut self) -> Result<(), ServerError> {
+        self.greet_if_needed()?;
         match self.call(Request::Shutdown)? {
             Response::ShuttingDown => Ok(()),
             other => Err(unexpected("shutdown", &other)),

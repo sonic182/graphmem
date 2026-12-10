@@ -1,13 +1,9 @@
-//! Starting, stopping and inspecting the server process. The pid file is only
-//! trusted after the server behind the socket has answered `hello`.
+//! Starting, stopping and inspecting the server process. `server.json` is only
+//! trusted after the server it names has answered `hello`.
 
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
-    os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
+    io,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -16,10 +12,11 @@ use std::{
 use crate::infrastructure::{config::EmbeddingConfig, file_lock::FileLock};
 
 use super::{
-    Hello, ServerError, ServerPaths, connect,
+    Hello, PROTOCOL_VERSION, ServerError, ServerInfo, ServerPaths, connect,
     daemon::{install_signal_handlers, serve},
+    info::new_token,
     process,
-    transport::Listener,
+    transport::{Kind, Listener},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,19 +40,19 @@ pub enum StopOutcome {
 
 enum Probe {
     Running(Hello),
-    /// Nothing listens on the socket (missing or refusing).
+    /// Nothing listens at the endpoint (no `server.json`, or it refuses).
     NotRunning,
-    /// Something accepted and then hung up; the pid file must confirm it is dead.
+    /// Something accepted and then hung up; `server.json` must confirm it is dead.
     Dropped,
 }
 
-/// Asks the socket for `hello`. A missing, refusing or resetting socket means
-/// no server; one that accepts but does not answer in time is an error. Callers
+/// Asks the endpoint for `hello`. A missing, refusing or resetting endpoint
+/// means no server; one that accepts but does not answer in time is an error. Callers
 /// that delete files probe again under the lock first.
 fn probe(paths: &ServerPaths) -> Result<Probe, ServerError> {
     match connect(paths, Some(PROBE_TIMEOUT)).and_then(|mut client| client.hello()) {
         Ok(hello) => Ok(Probe::Running(hello)),
-        Err(error) if error.server_is_gone() => Ok(if error.socket_is_dead() {
+        Err(error) if error.server_is_gone() => Ok(if error.endpoint_is_dead() {
             Probe::NotRunning
         } else {
             Probe::Dropped
@@ -73,11 +70,11 @@ fn remove_if_present(path: &std::path::Path) -> io::Result<()> {
 
 fn remove_leftovers(paths: &ServerPaths) -> io::Result<()> {
     remove_if_present(&paths.socket)?;
-    remove_if_present(&paths.pid)
+    remove_if_present(&paths.info)
 }
 
 /// Removes the files of a server that is not running. After a hang-up rather
-/// than a refusal, the pid file must first show that no gmem server is alive.
+/// than a refusal, `server.json` must first show that no gmem server is alive.
 fn clear_stale(paths: &ServerPaths, probe: &Probe) -> Result<(), ServerError> {
     if matches!(probe, Probe::Dropped)
         && let Some(pid) = read_pid(paths).filter(|&pid| process::alive(pid))
@@ -93,16 +90,21 @@ fn clear_stale(paths: &ServerPaths, probe: &Probe) -> Result<(), ServerError> {
 
 fn restrict_data_dir(paths: &ServerPaths) -> io::Result<()> {
     fs::create_dir_all(&paths.dir)?;
-    fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o700))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&paths.dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// The running server, or `None`; leftovers of a dead one are removed. A data
-/// directory without a socket or pid file is never touched.
+/// directory without a socket or `server.json` is never touched.
 pub fn status(paths: &ServerPaths) -> Result<Option<Hello>, ServerError> {
     if let Probe::Running(hello) = probe(paths)? {
         return Ok(Some(hello));
     }
-    if !paths.socket.exists() && !paths.pid.exists() {
+    if !paths.socket.exists() && !paths.info.exists() {
         return Ok(None);
     }
     let _lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
@@ -122,7 +124,7 @@ pub fn start(
     config: &EmbeddingConfig,
     extra_args: &[String],
 ) -> Result<StartOutcome, ServerError> {
-    paths.check_socket_path()?;
+    check_transport(paths)?;
     restrict_data_dir(paths)?;
     let lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
     match probe(paths)? {
@@ -148,22 +150,50 @@ pub fn start(
     })
 }
 
+/// Fails early for a transport the platform cannot serve or a socket path
+/// that cannot be bound.
+fn check_transport(paths: &ServerPaths) -> Result<Kind, ServerError> {
+    let kind = Kind::selected()?;
+    if kind == Kind::Unix {
+        paths.check_socket_path()?;
+    }
+    Ok(kind)
+}
+
 fn spawn(paths: &ServerPaths, extra_args: &[String]) -> Result<Child, ServerError> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&paths.log)?;
+    let mut log = OpenOptions::new();
+    log.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut log, 0o600);
+    let log = log.open(&paths.log)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .args(extra_args)
         .args(["server", "run"])
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        // A new process group keeps the terminal's Ctrl-C and job control away from it.
-        .process_group(0);
+        .stderr(log);
+    detach(&mut command);
     Ok(command.spawn()?)
+}
+
+/// A new process group keeps the terminal's Ctrl-C and job control away from
+/// the server.
+#[cfg(unix)]
+fn detach(command: &mut Command) {
+    std::os::unix::process::CommandExt::process_group(command, 0);
+}
+
+/// No console of its own (so no window, and closing the parent's console does
+/// not end it) and no Ctrl-C from the parent's.
+#[cfg(windows)]
+fn detach(command: &mut Command) {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+    );
 }
 
 fn wait_until_ready(paths: &ServerPaths, child: &mut Child) -> Result<Hello, ServerError> {
@@ -190,7 +220,7 @@ fn wait_until_ready(paths: &ServerPaths, child: &mut Child) -> Result<Hello, Ser
 }
 
 /// Asks the server to shut down and waits until its files are gone; falls back
-/// to SIGTERM when it does not.
+/// to SIGTERM when it does not (on Windows it reports the pid instead).
 pub fn stop(paths: &ServerPaths) -> Result<StopOutcome, ServerError> {
     let hello = match status(paths) {
         Ok(Some(hello)) => hello,
@@ -219,8 +249,8 @@ pub fn stop(paths: &ServerPaths) -> Result<StopOutcome, ServerError> {
     Ok(StopOutcome::Stopped { pid: hello.pid })
 }
 
-/// The server holds its socket but does not answer: signal the process named
-/// in the pid file, but only if it is alive and verifiably a `gmem server run`.
+/// The server holds its endpoint but does not answer: signal the process named
+/// in `server.json`, but only if it is alive and verifiably a `gmem server run`.
 fn stop_unresponsive(paths: &ServerPaths, cause: ServerError) -> Result<StopOutcome, ServerError> {
     let Some(pid) = read_pid(paths).filter(|&pid| pid > 1 && process::alive(pid)) else {
         return Err(cause);
@@ -247,7 +277,7 @@ fn wait_until_gone(paths: &ServerPaths, timeout: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < timeout {
         // Errors are expected while the server closes its socket.
-        if matches!(probe(paths), Ok(Probe::NotRunning)) && !paths.pid.exists() {
+        if matches!(probe(paths), Ok(Probe::NotRunning)) && !paths.info.exists() {
             return true;
         }
         thread::sleep(POLL);
@@ -256,23 +286,23 @@ fn wait_until_gone(paths: &ServerPaths, timeout: Duration) -> bool {
 }
 
 fn read_pid(paths: &ServerPaths) -> Option<u32> {
-    fs::read_to_string(&paths.pid).ok()?.trim().parse().ok()
+    ServerInfo::read(paths).ok().map(|info| info.pid)
 }
 
-/// Signals only the pid the pid file names. A process that is already gone is
+/// Signals only the pid `server.json` names. A process that is already gone is
 /// the outcome we wanted.
 fn terminate(paths: &ServerPaths, pid: u32) -> Result<(), ServerError> {
     if pid <= 1 || read_pid(paths) != Some(pid) {
         return Err(ServerError::Failed(format!(
             "refusing to signal pid {pid}: it is not the pid in {}",
-            paths.pid.display()
+            paths.info.display()
         )));
     }
     process::terminate(pid)
         .map_err(|error| ServerError::Failed(format!("could not signal pid {pid}: {error}")))
 }
 
-/// Removes the pid file and socket on exit, but only when they are still ours.
+/// Removes `server.json` and the socket on exit, but only when they are still ours.
 struct Registration<'a> {
     paths: &'a ServerPaths,
 }
@@ -280,27 +310,15 @@ struct Registration<'a> {
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
         let _lock = FileLock::exclusive(&self.paths.lock, LOCK_NOTICE);
-        let ours = fs::read_to_string(&self.paths.pid)
-            .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
-        if ours {
+        if read_pid(self.paths) == Some(std::process::id()) {
             let _ = remove_leftovers(self.paths);
         }
     }
 }
 
-fn write_pid_file(paths: &ServerPaths) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&paths.pid)?;
-    writeln!(file, "{}", std::process::id())
-}
-
 /// Serves in the foreground until stopped. Fails when a server already runs.
 pub fn run(paths: &ServerPaths, config: EmbeddingConfig) -> Result<(), ServerError> {
-    paths.check_socket_path()?;
+    let kind = check_transport(paths)?;
     restrict_data_dir(paths)?;
     install_signal_handlers();
     let lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
@@ -311,15 +329,23 @@ pub fn run(paths: &ServerPaths, config: EmbeddingConfig) -> Result<(), ServerErr
         )));
     }
     clear_stale(paths, &Probe::NotRunning)?;
-    let listener = Listener::bind(&paths.socket)?;
-    if let Err(error) = write_pid_file(paths) {
+    let token = (kind == Kind::Tcp).then(new_token).transpose()?;
+    let (listener, endpoint) = Listener::bind(kind, paths)?;
+    let info = ServerInfo::new(
+        std::process::id(),
+        PROTOCOL_VERSION,
+        kind,
+        endpoint.clone(),
+        token.clone(),
+    );
+    if let Err(error) = info.write(paths) {
         let _ = remove_leftovers(paths);
         return Err(error.into());
     }
     drop(lock);
     let registration = Registration { paths };
-    tracing::info!(socket = %paths.socket.display(), model = %config.model, "embedding server listening");
-    let result = serve(listener, config);
+    tracing::info!(%kind, %endpoint, model = %config.model, "embedding server listening");
+    let result = serve(listener, config, token);
     drop(registration);
     result
 }

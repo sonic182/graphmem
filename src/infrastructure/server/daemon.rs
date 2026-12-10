@@ -1,5 +1,6 @@
 //! The serving loop: accepts connections, answers requests, and exits on
-//! `shutdown`, SIGTERM/SIGINT, or after a period without requests.
+//! `shutdown`, SIGTERM/SIGINT (Ctrl-C or console close on Windows), or after a
+//! period without requests.
 
 use std::{
     io::{self, Read},
@@ -10,6 +11,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use ring::hmac;
 
 use crate::infrastructure::{
     config::EmbeddingConfig,
@@ -52,6 +55,7 @@ fn idle_timeout() -> Duration {
         .map_or(DEFAULT_IDLE, Duration::from_secs)
 }
 
+#[cfg(unix)]
 pub fn install_signal_handlers() {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
@@ -68,8 +72,30 @@ pub fn install_signal_handlers() {
     }
 }
 
+#[cfg(windows)]
+pub fn install_signal_handlers() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn request_stop(_: u32) -> i32 {
+        STOP.store(true, Ordering::Relaxed);
+        1
+    }
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        SetConsoleCtrlHandler(Some(request_stop), 1);
+    }
+}
+
 struct State {
     config: EmbeddingConfig,
+    /// What a connection must present in `hello` before anything else; `None`
+    /// when the transport is protected by file permissions.
+    token: Option<String>,
     idle: Duration,
     embedder: Mutex<Option<Embedder>>,
     dimensions: AtomicUsize,
@@ -107,7 +133,7 @@ impl State {
 
     fn dispatch(&self, request: Request) -> Response {
         match request {
-            Request::Hello => Response::Hello(self.hello()),
+            Request::Hello { .. } => Response::Hello(self.hello()),
             Request::Ping => Response::Pong,
             Request::Shutdown => Response::ShuttingDown,
             Request::Embed { kind, texts } => self
@@ -209,9 +235,14 @@ impl LogLimiter {
 }
 
 /// Serves until a stop is requested or the server has been idle too long.
-pub fn serve(listener: Listener, config: EmbeddingConfig) -> Result<(), ServerError> {
+pub fn serve(
+    listener: Listener,
+    config: EmbeddingConfig,
+    token: Option<String>,
+) -> Result<(), ServerError> {
     let state = Arc::new(State {
         config,
+        token,
         idle: idle_timeout(),
         embedder: Mutex::new(None),
         dimensions: AtomicUsize::new(0),
@@ -315,10 +346,36 @@ fn error_frame(message: impl Into<String>) -> Response {
     }
 }
 
+/// A connection to a server with a token must open with a `hello` that
+/// carries it; the comparison does not depend on how much of it matches.
+fn authenticate(state: &State, request: &Request) -> Result<(), &'static str> {
+    let Some(expected) = &state.token else {
+        return Ok(());
+    };
+    let Request::Hello { token } = request else {
+        return Err("authentication required: the first request must be hello with the token");
+    };
+    let given = token.as_deref().unwrap_or_default();
+    match tokens_match(expected, given) {
+        true => Ok(()),
+        false if token.is_none() => Err("authentication required: hello needs the token"),
+        false => Err("invalid token"),
+    }
+}
+
+/// `ring` verifies HMAC tags in constant time, which also hides how much of the
+/// token matched: the tags are as long as each other whatever the tokens are.
+fn tokens_match(expected: &str, given: &str) -> bool {
+    const DATA: &[u8] = b"graphmem server token";
+    let key = |token: &str| hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+    hmac::verify(&key(expected), DATA, hmac::sign(&key(given), DATA).as_ref()).is_ok()
+}
+
 fn connection(state: &State, mut stream: Stream, reserved: bool, _slot: ConnectionSlot) {
     if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
         return;
     }
+    let mut authenticated = false;
     loop {
         let request = match read_request(&mut stream) {
             Ok(Some(frame)) => parse_request(&frame),
@@ -332,6 +389,13 @@ fn connection(state: &State, mut stream: Stream, reserved: bool, _slot: Connecti
                 return;
             }
         };
+        if !authenticated {
+            if let Err(message) = authenticate(state, &request) {
+                let _ = write_frame(&mut stream, &error_frame(message));
+                return;
+            }
+            authenticated = true;
+        }
         if STOP.load(Ordering::Relaxed) {
             let _ = write_frame(&mut stream, &error_frame("server is shutting down"));
             return;
