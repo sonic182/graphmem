@@ -5,8 +5,9 @@ interpretation, see [conclusions.md](conclusions.md).
 
 ## Setup
 
-- **Scripts:** `scripts/eval_retrieval.py` drove the removed `gmem mcp` server over
-  stdio and is broken until it is ported to the CLI; graphs come from `scripts/extract_eval_graphs.py` (spaCy
+- **Scripts:** `scripts/eval_retrieval.py` (runs the `gmem` CLI; the numbers below
+  were measured through the removed `gmem mcp` server, and the lexical rows
+  reproduce exactly on the CLI); graphs come from `scripts/extract_eval_graphs.py` (spaCy
   `en_core_web_sm`, no LLM). Datasets come from
   `scripts/download_eval_datasets.py`.
 - **Datasets:** HotpotQA (distractor), 2WikiMultihopQA and MuSiQue, validation

@@ -137,3 +137,15 @@ def test_compare_handles_unknown_usage_without_reporting_zero_cost(
     report = output.read_text()
     assert "n/a<br>0/1" in report
     assert "$0.0000" not in report
+
+
+def test_eval_retrieval_self_check_drives_a_stand_in_gmem() -> None:
+    script = HERE.parent / "scripts" / "eval_retrieval.py"
+    completed = subprocess.run(
+        [sys.executable, str(script), "--self-check"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert "self-check OK" in completed.stdout
