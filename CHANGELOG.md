@@ -56,12 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match: recall with `gmem search --format json`, store with `gmem remember
   --entity` or `--json -`, revise with `gmem update`, and code lookups with
   `gmem code`, with `GRAPHMEM_SOURCE=agent` on recall. The Claude Code and
-  Codex hooks inject guidance only when `gmem version` runs, and print nothing
-  otherwise.
-- `gmem code diff` is now documented in `docs/cli.md`.
+  Codex hooks inject guidance only when `gmem version` runs; otherwise session
+  start prints a one-line `gmem not found` note and nothing is injected.
 
 ### Fixed
 
+- `gmem code diff` and `gmem code outline --depth` are now documented in
+  `docs/cli.md`.
 - pi and OpenCode guidance now names the resolved `gmem` executable by its
   absolute path when it is not on `PATH` (a downloaded binary or one chosen
   with `/graphmem-setup <path>`), instead of assuming `gmem`.

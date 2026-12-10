@@ -46,8 +46,9 @@ test("guidance and skills name only existing gmem commands and no MCP tools", as
 
 test("guidance runs a custom executable by its quoted path", () => {
   const text = guidance("/opt/my tools/gmem");
-  assert.ok(text.includes("'/opt/my tools/gmem' search"));
-  assert.ok(text.includes("'/opt/my tools/gmem' code find"));
+  const quote = process.platform === "win32" ? '"' : "'";
+  assert.ok(text.includes(`${quote}/opt/my tools/gmem${quote} search`));
+  assert.ok(text.includes(`${quote}/opt/my tools/gmem${quote} code find`));
   assert.doesNotMatch(text, /`gmem /);
 });
 
@@ -65,13 +66,16 @@ function runHook(script, event, pathValue) {
   return spawnSync(process.execPath, [script, event], { encoding: "utf8", env: { ...process.env, PATH: pathValue } });
 }
 
-test("hooks emit nothing when gmem does not resolve", async () => {
+test("without gmem, session start only notes it and subagents get nothing", async () => {
   await installedHook(async (script, dir) => {
-    for (const event of ["SessionStart", "SubagentStart"]) {
-      const result = runHook(script, event, dir);
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.stdout, "");
-    }
+    const start = runHook(script, "SessionStart", dir);
+    assert.equal(start.status, 0, start.stderr);
+    const output = JSON.parse(start.stdout);
+    assert.match(output.systemMessage, /gmem not found/);
+    assert.equal(output.hookSpecificOutput, undefined);
+    const sub = runHook(script, "SubagentStart", dir);
+    assert.equal(sub.status, 0, sub.stderr);
+    assert.equal(sub.stdout, "");
   });
 });
 

@@ -10,7 +10,11 @@ function gmemResolves() {
   return !probe.error && probe.status === 0;
 }
 
-if (gmemResolves()) {
+if (!gmemResolves()) {
+  if (eventName === "SessionStart") {
+    process.stdout.write(JSON.stringify({ systemMessage: "GRAPHMEM: gmem not found on PATH; memory guidance is off" }));
+  }
+} else {
   const output = {
     hookSpecificOutput: {
       hookEventName: eventName,

@@ -5,7 +5,8 @@ const INTRO = (gmem) => `Graphmem (gmem) is available as a CLI for durable proje
 }`;
 
 export function shellWord(command) {
-  return /^[\w@%+=:,./-]+$/.test(command) ? command : `'${command.replaceAll("'", "'\\''")}'`;
+  if (/^[\w@%+=:,./-]+$/.test(command)) return command;
+  return process.platform === "win32" ? `"${command}"` : `'${command.replaceAll("'", "'\\''")}'`;
 }
 
 export function guidance(command = "gmem") {

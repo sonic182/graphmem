@@ -74,11 +74,13 @@ export function resolveBinary() {
     ?? usable(path.join(packageRoot, "vendor", target, executable), version);
 }
 
-// "gmem" when a shell would find this executable by name, else its absolute path.
+// "gmem" only when a shell would run exactly this executable by name, else its absolute path.
 export function commandFor(candidate) {
-  const dir = path.dirname(candidate);
-  const onPath = (process.env.PATH ?? "").split(path.delimiter).some(entry => entry && path.resolve(entry) === dir);
-  return onPath && path.basename(candidate) === executable ? "gmem" : candidate;
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const found = path.resolve(dir, executable);
+    if (existsSync(found)) return found === path.resolve(candidate) ? "gmem" : candidate;
+  }
+  return candidate;
 }
 
 async function download(url, signal) {

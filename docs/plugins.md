@@ -1,7 +1,7 @@
 # Editor plugins
 
 Plugins add Graphmem's memory and code-navigation skills, and session guidance. Agents run the
-`gmem` CLI from the shell; the guidance text lives once in `plugin/guidance.js`.
+`gmem` CLI from the shell; the guidance text lives once in `plugin/guidance.js`. The commands in it assume a POSIX shell (Git Bash on Windows).
 
 Claude Code and Codex need [`gmem` installed](../README.md#install) and
 Node.js on `PATH`. Pi and OpenCode can also use a package-local binary.
@@ -20,8 +20,9 @@ Alternatively, inside Claude Code, open `/plugins`, go to the marketplace menu,
 and add `sonic182/graphmem`. Then select `graphmem` in the plugin list and install it.
 
 Check that `gmem version` runs in your shell. The session hook injects guidance
-only when it does, and the `GRAPHMEM: memory guidance active` line confirms it;
-without a working `gmem` it prints nothing.
+only when it does, and the `GRAPHMEM: memory guidance active` line confirms it.
+Without a working `gmem`, session start shows one `gmem not found` line and
+injects nothing; subagents get nothing either.
 
 To keep Graphmem as your only memory store, add this to your shell profile:
 

@@ -87,7 +87,8 @@ test("Pi custom executable enables guidance once", { skip: process.platform === 
     assert.equal(await events.before_agent_start({}, ctx), undefined);
     await commands["graphmem-setup"].handler(executable, ctx);
     const message = (await events.before_agent_start({}, ctx)).message.content;
-    assert.ok(message.includes(`'${executable}' search`), "guidance runs the configured executable");
+    const quote = process.platform === "win32" ? '"' : "'";
+    assert.ok(message.includes(`${quote}${executable}${quote} search`), "guidance runs the configured executable");
     assert.doesNotMatch(message, /MCP/);
     assert.equal(await events.before_agent_start({}, ctx), undefined);
   });
@@ -191,8 +192,26 @@ test("OpenCode injects CLI guidance once the gmem binary resolves", { skip: proc
     await hooks["experimental.chat.system.transform"]({}, output);
     await hooks["experimental.session.compacting"]({}, output);
     assert.equal(output.system.length, 1);
-    assert.match(output.system[0], /gmem search/);
+    assert.ok(output.system[0].includes("`gmem search"), "a PATH-resolved binary is called plain gmem");
     assert.doesNotMatch(output.system[0], /MCP/);
     assert.equal(output.context.length, 1);
+  });
+});
+
+test("OpenCode names the executable by path when an earlier gmem on PATH is unusable", { skip: process.platform === "win32" }, async () => {
+  await fixture(async ({ dir, openCodePlugin }) => {
+    const hooks = await openCodePlugin();
+    const broken = path.join(dir, "broken");
+    const good = path.join(dir, "good");
+    await mkdir(broken);
+    await mkdir(good);
+    await writeFile(path.join(broken, "gmem"), "#!/bin/sh\nexit 1\n");
+    await writeFile(path.join(good, "gmem"), "#!/bin/sh\necho 'gmem 0.9.0'\n");
+    await chmod(path.join(broken, "gmem"), 0o755);
+    await chmod(path.join(good, "gmem"), 0o755);
+    process.env.PATH = [broken, good].join(path.delimiter);
+    const output = { system: [] };
+    await hooks["experimental.chat.system.transform"]({}, output);
+    assert.ok(output.system[0].includes(`${path.join(good, "gmem")} search`));
   });
 });
