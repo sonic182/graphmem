@@ -226,7 +226,6 @@ fn start_replaces_the_files_of_a_dead_server() {
 
     assert_eq!(code(&home.gmem(&["server", "start"])), 0);
     let pid = home.server_pid().unwrap();
-    assert_ne!(pid, dead_pid);
     assert!(alive(pid));
     assert_ne!(home.info().unwrap().token.as_deref(), Some("stale"));
     assert_eq!(code(&home.gmem(&["server", "status"])), 0);

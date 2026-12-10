@@ -131,7 +131,7 @@ fn checked_flush_rolls_back_when_a_scope_is_rejected() {
 }
 
 #[test]
-fn checked_flush_cannot_delete_a_concurrent_foreign_insertion() {
+fn checked_flush_holds_the_write_lock_so_a_concurrent_insertion_waits_for_it() {
     let (mut database, path) = test_database();
     let local = database
         .remember_with_graph(
@@ -143,38 +143,36 @@ fn checked_flush_cannot_delete_a_concurrent_foreign_insertion() {
             &[],
         )
         .unwrap();
-    let mut concurrent = Database::open(&path).unwrap();
-    let mut inserted = None;
-    let result = database.flush_with_scope_check(|scope| -> Result<(), graphmem::StorageError> {
-        assert_eq!(scope, "global");
-        inserted = Some(
-            concurrent
-                .remember_with_graph(
-                    "concurrent foreign",
-                    "observation",
-                    0.0,
-                    &["repo:/foreign".to_owned()],
-                    &[],
-                    &[],
-                )?
-                .id,
-        );
-        Ok(())
-    });
-    assert!(
-        result.is_err(),
-        "flush must not upgrade an obsolete read snapshot"
-    );
-    assert!(database.get_memory(local.id).unwrap().is_some());
+    let mut inserter = None;
+    database
+        .flush_with_scope_check(|scope| -> Result<(), graphmem::StorageError> {
+            assert_eq!(scope, "global");
+            let writer_path = path.clone();
+            inserter = Some(std::thread::spawn(move || {
+                Database::open(&writer_path)
+                    .unwrap()
+                    .remember_with_graph(
+                        "concurrent foreign",
+                        "observation",
+                        0.0,
+                        &["repo:/foreign".to_owned()],
+                        &[],
+                        &[],
+                    )
+                    .unwrap()
+                    .id
+            }));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(Database::open(&path).unwrap().stats().unwrap().memories, 1);
+            Ok(())
+        })
+        .unwrap();
+    let inserted = inserter.unwrap().join().unwrap();
+    assert!(database.get_memory(local.id).unwrap().is_none());
     assert_eq!(
-        database
-            .get_memory(inserted.unwrap())
-            .unwrap()
-            .unwrap()
-            .content,
+        database.get_memory(inserted).unwrap().unwrap().content,
         "concurrent foreign"
     );
-    drop(concurrent);
     drop(database);
     remove_database(&path);
 }

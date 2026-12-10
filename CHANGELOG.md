@@ -13,12 +13,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listens on TCP at 127.0.0.1 (ephemeral port) and requires a random token in
   the first `hello` of each connection. Linux and macOS keep the Unix domain
   socket.
+- `gmem remember --jsonl <FILE|->` loads many memories at once, one JSON object
+  per line in the `--json -` shape. Memories are embedded in batches and stored
+  in transactions of 32, each memory with its vectors or not at all; a line that
+  fails is reported with its number and the rest are kept (exit 1 if any failed).
+  See [docs/cli.md](docs/cli.md#bulk-loading).
 
 ### Changed
 
 - A running embedding server is described by `$GRAPHMEM_HOME/server.json`
   (pid, protocol, version, transport, endpoint, token for TCP, start time)
   instead of `server.pid`; see [docs/cli.md](docs/cli.md#gmem-server).
+
+### Fixed
+
+- Parallel writers no longer fail with `SQLite error: database is locked`.
+  Transactions are now opened with the write lock, so a writer waits for the
+  busy timeout, now 30 seconds instead of 5; before, the first insert of a
+  process could fail at once even when the other writer held the lock for
+  milliseconds.
 
 ## [0.19.0-beta.1] - 2026-12-10
 

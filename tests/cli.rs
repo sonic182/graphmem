@@ -1177,3 +1177,169 @@ fn parallel_first_opens_of_an_old_store_all_migrate_once() {
         fs::remove_dir_all(data_dir).expect("test data directory is removed");
     }
 }
+
+#[test]
+fn remember_jsonl_stores_valid_lines_reports_the_bad_ones_and_reads_back_as_written() {
+    let data_dir = data_dir();
+    let lines = [
+        json!({"content": "Billing retries use backoff", "type": "decision", "scopes": ["global"],
+               "entities": [{"kind": "service", "name": "billing-api"}]})
+        .to_string(),
+        String::new(),
+        "{\"content\": ".to_owned(),
+        json!({"content": "", "scopes": ["global"]}).to_string(),
+        json!({"content": "Auth tokens expire after an hour", "scopes": ["global"]}).to_string(),
+    ]
+    .join("\n");
+    let file = data_dir.with_extension("jsonl");
+    fs::write(&file, &lines).unwrap();
+
+    let reported = run(
+        &data_dir,
+        &[
+            "remember",
+            "--jsonl",
+            file.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    assert_eq!(reported.status.code(), Some(1));
+    let results = String::from_utf8(reported.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        results
+            .iter()
+            .map(|row| row["line"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 3, 4, 5]
+    );
+    assert!(
+        results[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid JSON payload")
+    );
+    assert!(results[2]["error"].as_str().unwrap().contains("content"));
+
+    let shown = json_of(run(
+        &data_dir,
+        &["show", &results[0]["id"].to_string(), "--format", "json"],
+    ));
+    assert_eq!(shown["memory"]["content"], "Billing retries use backoff");
+    assert_eq!(shown["memory"]["memory_type"], "decision");
+    assert_eq!(shown["scopes"][0]["name"], "global");
+    assert_eq!(shown["entities"][0]["name"], "billing-api");
+    assert_eq!(
+        stdout(run(&data_dir, &["stats"])).lines().next(),
+        Some("memories: 2")
+    );
+
+    let text = run_with_stdin(
+        &data_dir,
+        &["remember", "--jsonl", "-"],
+        &json!({"content": "one more", "scopes": ["global"]}).to_string(),
+    );
+    assert_eq!(text.status.code(), Some(0));
+    assert_eq!(stdout(text).trim(), "stored 1, failed 0");
+
+    fs::remove_file(file).unwrap();
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}
+
+#[test]
+fn parallel_remembers_wait_for_each_other_instead_of_failing() {
+    let data_dir = data_dir();
+    assert!(run(&data_dir, &["stats"]).status.success());
+    let writers = (0..8)
+        .map(|writer| {
+            let data_dir = data_dir.clone();
+            std::thread::spawn(move || {
+                (0..6)
+                    .map(|item| {
+                        let content = format!("writer {writer} item {item}");
+                        let output = run(&data_dir, &["remember", &content, "--scope", "global"]);
+                        (
+                            output.status.success(),
+                            String::from_utf8_lossy(&output.stderr).into_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect::<Vec<_>>();
+    for writer in writers {
+        for (succeeded, stderr) in writer.join().unwrap() {
+            assert!(succeeded, "{stderr}");
+        }
+    }
+    assert_eq!(
+        stdout(run(&data_dir, &["stats"])).lines().next(),
+        Some("memories: 48")
+    );
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}
+
+#[test]
+fn remember_jsonl_keeps_line_numbers_across_batches_and_oversized_lines() {
+    let data_dir = data_dir();
+    let valid = |index: usize| json!({"content": format!("chunk {index}"), "scopes": ["global"]});
+    let empty = json!({"content": "", "scopes": ["global"]}).to_string();
+    let lines = (1..=300)
+        .map(|number| match number {
+            256 | 257 | 300 => empty.clone(),
+            _ => valid(number).to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reported = run_with_stdin(
+        &data_dir,
+        &["remember", "--jsonl", "-", "--format", "json"],
+        &lines,
+    );
+    assert_eq!(reported.status.code(), Some(1));
+    let failed = String::from_utf8(reported.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row.get("error").is_some())
+        .map(|row| row["line"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(failed, [256, 257, 300]);
+    assert_eq!(
+        stdout(run(&data_dir, &["stats"])).lines().next(),
+        Some("memories: 297")
+    );
+
+    let limit = 4 * 1024 * 1024;
+    let padded = |bytes: usize| {
+        let prefix = "{\"content\": \"";
+        let suffix = "\"}";
+        format!(
+            "{prefix}{}{suffix}",
+            "a".repeat(bytes - prefix.len() - suffix.len())
+        )
+    };
+    let file = [
+        padded(limit),
+        padded(limit + 1),
+        valid(3).to_string(),
+        String::new(),
+    ]
+    .join("\n");
+    let reported = run_with_stdin(&data_dir, &["remember", "--jsonl", "-"], &file);
+    assert_eq!(reported.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&reported.stderr);
+    assert!(stderr.contains("line 2: ") && stderr.contains("larger than"));
+    assert!(!stderr.contains("line 1: ") && !stderr.contains("line 3: "));
+    assert!(
+        String::from_utf8(reported.stdout)
+            .unwrap()
+            .contains("stored 2, failed 1")
+    );
+
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}

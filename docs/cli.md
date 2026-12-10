@@ -24,8 +24,8 @@ the JSON. Errors are a plain-text message on stderr in both formats, plus a non-
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | Any other failure (storage, embedding model, `git`, a `gmem code` failure such as an unknown revision or a missing file, ...) |
-| `2` | Invalid request: bad or out-of-range argument, empty content or type, a non-finite or out-of-range importance, an empty relation, malformed or oversized (over 4 MiB) `--json -` payload, invalid configuration value (such as `--retrieval-damping 2`), invalid or read-only scope, `flush` without `--yes`, unknown `GRAPHMEM_SOURCE` |
+| `1` | Any other failure (storage, embedding model, `git`, a `gmem code` failure such as an unknown revision or a missing file, `remember --jsonl` with any line not stored, ...) |
+| `2` | Invalid request: bad or out-of-range argument, empty content or type, a non-finite or out-of-range importance, an empty relation, malformed or oversized (over 4 MiB) `--json -` payload, an unreadable `--jsonl` file, invalid configuration value (such as `--retrieval-damping 2`), invalid or read-only scope, `flush` without `--yes`, unknown `GRAPHMEM_SOURCE` |
 | `3` | A memory or entity was not found, or `gmem server status` found no running server |
 
 `GRAPHMEM_SOURCE=agent` makes `search` and `show` log their recall events with
@@ -68,6 +68,7 @@ Store a new narrative memory.
 | `--scope <scope>` (repeatable) | the current repo scope, or `global` outside a repo | Only the current repository and `global` may be attached. Foreign scopes reject the entire call. |
 | `--entity <kind:name>` (repeatable) | none | Entities attached to the memory for graph-assisted recall. |
 | `--json -` | | Read the whole memory from stdin instead of flags and `<content>`. |
+| `--jsonl <FILE\|->` | | Store many memories, one JSON object per line, from a file or stdin; see [Bulk loading](#bulk-loading). Cannot be combined with `<content>`, `--json -` or the memory flags. |
 
 `--json -` takes `{"content", "memory_type" (or "type"), "importance",
 "scopes", "entities": [{"kind", "name"}], "relations": [{"source": {"kind",
@@ -87,6 +88,40 @@ gmem remember "Use cargo nextest for integration tests" \
   --type convention --importance 0.7 --entity tool:nextest
 echo '{"content": "Billing reads sessions", "relations": [{"source": {"kind": "service", "name": "billing"}, "relation": "reads", "target": {"kind": "database", "name": "sessions"}}]}' \
   | gmem remember --json -
+```
+
+### Bulk loading
+
+`gmem remember --jsonl chunks.jsonl` (or `--jsonl -` for stdin) loads a corpus
+in one process. Each non-blank line is a JSON object in the shape `--json -`
+takes (blank lines are skipped, malformed ones are reported); the memory flags
+and `<content>` do not apply. Memories are validated, then written in batches of
+256: a batch embeds all its texts (memories, and the new entities and relations
+they bring, each distinct text once) in one model call before any transaction
+opens, then stores them in transactions of 32 so the database write lock is
+held only briefly. Each memory still commits with its vectors or not at all,
+and a memory that cannot be stored or embedded does not stop the others. If
+the model keeps failing, the rest of the batch is reported without trying each
+one.
+
+Text output is `stored N, failed M` on stdout and one `line <n>: <error>` per
+failure on stderr, where `n` is the 1-based line of the input. With
+`--format json` stdout is one JSON object per input line instead (blank lines
+have none): `{"line": n, "id": <id>}` or `{"line": n, "error": "..."}`. The exit
+code is `0` when every line was stored and `1` when any failed, so a load can be
+repeated with only the failed lines. If a transaction fails (for example
+another writer held the database lock for longer than 30 seconds), every line
+of it is reported and none of it is stored.
+
+One `--jsonl` process loads the model once, so a running
+[`gmem server`](#gmem-server) does not speed it up; it only helps loops that
+start one `gmem remember` per memory. `--embedding-batch-size` sets the texts
+per model call; on CPU the default of 1 is as fast as larger values, so the
+speed is the model's. Several `--jsonl` processes can load different files into
+one store at once.
+
+```sh
+gmem remember --jsonl chunks.jsonl --format json > loaded.jsonl
 ```
 
 ## `gmem update <id>`
@@ -470,7 +505,9 @@ ignored by the client). No `server.json`, or a stale one, means the in-process p
 without any message.
 
 `remember` and `update` embed before they open their database transaction, so
-a slow or stalled server never holds the database write lock.
+a slow or stalled server never holds the database write lock. Concurrent
+writers (such as parallel `remember` processes) queue for
+the write lock for up to 30 seconds instead of failing with `database is locked`.
 
 - **Mismatch** (another backend, model, revision or gmem version): the command
   embeds in-process and prints one warning naming both sides and suggesting

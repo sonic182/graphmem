@@ -1,8 +1,9 @@
 #![cfg(feature = "code")]
 
+#[cfg(unix)]
+use std::io::Write;
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
