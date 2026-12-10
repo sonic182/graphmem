@@ -1,65 +1,13 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use graphmem::Database;
-use serde_json::{Value, json};
-
-struct Mcp {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl Mcp {
-    fn start(home: &Path, extra_args: &[&str]) -> Self {
-        fs::create_dir_all(home).expect("MCP test home is created");
-        fs::write(home.join("config.toml"), "[embedding]\nenabled = false\n")
-            .expect("MCP test embeddings are disabled");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gmem"))
-            .arg("mcp")
-            .args(extra_args)
-            .env("GRAPHMEM_HOME", home)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("MCP server starts");
-        Self {
-            stdin: Some(child.stdin.take().expect("MCP stdin")),
-            stdout: BufReader::new(child.stdout.take().expect("MCP stdout")),
-            child,
-        }
-    }
-
-    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
-        let request = json!({"jsonrpc":"2.0", "id": id, "method": method, "params": params});
-        let stdin = self.stdin.as_mut().expect("MCP stdin");
-        writeln!(stdin, "{request}").expect("request is written");
-        stdin.flush().expect("request is flushed");
-        let mut line = String::new();
-        loop {
-            line.clear();
-            self.stdout.read_line(&mut line).expect("response is read");
-            assert!(!line.is_empty(), "MCP server closed stdout");
-            let response: Value = serde_json::from_str(&line).expect("response is JSON");
-            if response.get("id") == Some(&json!(id)) {
-                return response;
-            }
-        }
-    }
-}
-
-impl Drop for Mcp {
-    fn drop(&mut self) {
-        self.stdin.take();
-        let _ = self.child.wait();
-    }
-}
+use graphmem::{Database, EntityReference, Relation};
+use serde_json::json;
 
 fn data_dir() -> PathBuf {
     let nonce = SystemTime::now()
@@ -67,6 +15,27 @@ fn data_dir() -> PathBuf {
         .expect("system clock is valid")
         .as_nanos();
     std::env::temp_dir().join(format!("graphmem-cli-test-{}-{nonce}", std::process::id()))
+}
+
+fn relation(
+    source_kind: &str,
+    source: &str,
+    relation: &str,
+    target_kind: &str,
+    target: &str,
+) -> Relation {
+    Relation {
+        source: EntityReference {
+            kind: source_kind.to_owned(),
+            name: source.to_owned(),
+        },
+        relation: relation.to_owned(),
+        target: EntityReference {
+            kind: target_kind.to_owned(),
+            name: target.to_owned(),
+        },
+        metadata: None,
+    }
 }
 
 fn run(data_dir: &Path, args: &[&str]) -> Output {
@@ -371,7 +340,7 @@ fn memory_lifecycle_works_across_cli_processes() {
 }
 
 #[test]
-fn retrieval_overrides_apply_to_cli_and_mcp() {
+fn retrieval_overrides_apply_to_the_cli() {
     let data_dir = data_dir();
 
     // Global flags are accepted before and after the subcommand.
@@ -396,38 +365,27 @@ fn retrieval_overrides_apply_to_cli_and_mcp() {
             .success()
     );
 
-    // `gmem mcp` accepts the same global flags.
-    let mut mcp = Mcp::start(&data_dir, &["--retrieval-damping", "0.7"]);
-    mcp.request(
-        1,
-        "initialize",
-        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
-    );
-    drop(mcp);
-
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
 }
 
 #[test]
-fn graph_command_inspects_entities_seeded_via_mcp() {
+fn graph_command_inspects_seeded_entities() {
     let data_dir = data_dir();
-    let mut mcp = Mcp::start(&data_dir, &[]);
-    mcp.request(
-        1,
-        "initialize",
-        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
-    );
-    mcp.request(
-        2,
-        "tools/call",
-        json!({"name":"relate","arguments":{"source":{"kind":"component","name":"api"},"relation":"depends_on","target":{"kind":"database","name":"sqlite"}}}),
-    );
-    mcp.request(
-        3,
-        "tools/call",
-        json!({"name":"relate","arguments":{"source":{"kind":"database","name":"sqlite"},"relation":"uses","target":{"kind":"language","name":"rust"}}}),
-    );
-    drop(mcp);
+    let mut database = Database::open(&data_dir.join("memory.sqlite")).expect("database opens");
+    database
+        .remember_with_graph(
+            "api graph note",
+            "observation",
+            0.0,
+            &["global".to_owned()],
+            &[],
+            &[
+                relation("component", "api", "depends_on", "database", "sqlite"),
+                relation("database", "sqlite", "uses", "language", "rust"),
+            ],
+        )
+        .unwrap();
+    drop(database);
 
     let graphed = stdout(run(
         &data_dir,
@@ -460,33 +418,32 @@ fn graph_command_inspects_entities_seeded_via_mcp() {
 #[test]
 fn show_prints_entities_and_relations_and_list_pages() {
     let data_dir = data_dir();
-    let mut mcp = Mcp::start(&data_dir, &[]);
-    mcp.request(
-        1,
-        "initialize",
-        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
-    );
-    let first = mcp.request(
-        2,
-        "tools/call",
-        json!({"name":"remember","arguments":{
-            "content":"first note",
-            "scopes":["global"],
-            "entities":[{"kind":"module","name":"auth"}],
-            "relations":[{
-                "source":{"kind":"service","name":"billing-api"},
-                "relation":"depends_on",
-                "target":{"kind":"database","name":"sqlite"}
-            }]
-        }}),
-    );
-    let id = first["result"]["structuredContent"]["id"].as_i64().unwrap();
-    mcp.request(
-        3,
-        "tools/call",
-        json!({"name":"remember","arguments":{"content":"second note","scopes":["global"]}}),
-    );
-    drop(mcp);
+    let mut database = Database::open(&data_dir.join("memory.sqlite")).expect("database opens");
+    let global = ["global".to_owned()];
+    let first = database
+        .remember_with_graph(
+            "first note",
+            "observation",
+            0.0,
+            &global,
+            &[EntityReference {
+                kind: "module".to_owned(),
+                name: "auth".to_owned(),
+            }],
+            &[relation(
+                "service",
+                "billing-api",
+                "depends_on",
+                "database",
+                "sqlite",
+            )],
+        )
+        .unwrap();
+    database
+        .remember_with_graph("second note", "observation", 0.0, &global, &[], &[])
+        .unwrap();
+    drop(database);
+    let id = first.id;
 
     let shown = stdout(run(&data_dir, &["show", &id.to_string()]));
     assert!(shown.contains("entities: module:auth, service:billing-api, database:sqlite"));
@@ -651,10 +608,10 @@ fn tui_requires_an_interactive_terminal() {
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
 }
 
-fn git_init(directory: &Path) {
+fn git(directory: &Path, args: &[&str]) {
     assert!(
         Command::new("git")
-            .args(["init", "--quiet"])
+            .args(args)
             .current_dir(directory)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -663,8 +620,13 @@ fn git_init(directory: &Path) {
             .env_remove("GIT_PREFIX")
             .status()
             .unwrap()
-            .success()
+            .success(),
+        "git {args:?} failed"
     );
+}
+
+fn git_init(directory: &Path) {
+    git(directory, &["init", "--quiet"]);
 }
 
 fn has_row(report: &str, row: &[&str]) -> bool {
@@ -728,24 +690,92 @@ fn health_reads_back_the_recall_log_and_flags_missing_paths() {
     fs::remove_dir_all(root).expect("test data directory is removed");
 }
 
+fn remembered_id(output: Output) -> String {
+    stdout(output)
+        .trim()
+        .strip_prefix("remembered: ")
+        .unwrap()
+        .to_owned()
+}
+
+fn scope_of(home: &Path, id: &str) -> String {
+    let database = Database::open(&home.join("memory.sqlite")).unwrap();
+    let scopes = database.list_memory_scopes(id.parse().unwrap()).unwrap();
+    assert_eq!(scopes.len(), 1);
+    scopes[0].name.clone()
+}
+
 #[test]
-fn mcp_recalls_are_logged_with_the_mcp_source() {
-    let data_dir = data_dir();
-    let mut mcp = Mcp::start(&data_dir, &[]);
-    mcp.request(
-        1,
-        "initialize",
-        json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+fn linked_worktrees_share_the_repository_scope() {
+    let root = data_dir();
+    let (home, main, linked, other) = (
+        root.join("home"),
+        root.join("main"),
+        root.join("linked"),
+        root.join("other"),
     );
-    mcp.request(
-        2,
-        "tools/call",
-        json!({"name":"recall","arguments":{"query":"nothing stored yet"}}),
+    fs::create_dir_all(main.join("src")).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    git_init(&main);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
     );
-    drop(mcp);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git_init(&other);
 
-    let report = stdout(run(&data_dir, &["health"]));
-    assert!(has_row(&report, &["mcp", "search", "1", "1"]), "{report}");
+    let id = remembered_id(run_in(&home, &main, &["remember", "shared worktree note"]));
+    assert_eq!(
+        scope_of(&home, &id),
+        format!(
+            "repo:{}",
+            main.join(".git").canonicalize().unwrap().display()
+        )
+    );
+    for directory in [&linked, &main.join("src")] {
+        assert!(stdout(run_in(&home, directory, &["list"])).contains("shared worktree note"));
+        assert!(stdout(run_in(&home, directory, &["show", &id])).contains("shared worktree note"));
+    }
+    assert!(!run_in(&home, &other, &["show", &id]).status.success());
 
-    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bare_repositories_use_their_own_scope_instead_of_global() {
+    let root = data_dir();
+    let (home, bare) = (root.join("home"), root.join("project.git"));
+    fs::create_dir_all(&root).unwrap();
+    git(
+        &root,
+        &["init", "--bare", "--quiet", bare.to_str().unwrap()],
+    );
+
+    let id = remembered_id(run_in(&home, &bare, &["remember", "bare repository note"]));
+    assert_eq!(
+        scope_of(&home, &id),
+        format!("repo:{}", bare.canonicalize().unwrap().display())
+    );
+    assert!(!stdout(run_in(&home, &root, &["list"])).contains("bare repository note"));
+
+    fs::remove_dir_all(root).unwrap();
 }

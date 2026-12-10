@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Minimal Strands agent benchmark for the gmem code tools.
 
+Broken: it launches the removed `gmem mcp`; to be ported to the CLI (card 1621).
+
 Runs the tasks in ``tasks.json`` against three comparable Strands
 agents and records real token usage, tool calls, source lines read and wall
 time for each run:

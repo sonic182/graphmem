@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Grid sweep for gmem's [retrieval] defaults over the eval harness.
+# Broken: scripts/eval_retrieval.py still drives the removed `gmem mcp` (card 1621).
 #
 # Drives scripts/eval_retrieval.py once, passing one --retrieval per config in
 # the cartesian product of the value lists passed on the command line. The

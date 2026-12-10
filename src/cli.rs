@@ -76,7 +76,6 @@ enum Command {
     Health(HealthArgs),
     Migrate,
     Version,
-    Mcp,
     Tui,
     /// Outline and find symbols in the current Git checkout.
     #[cfg(feature = "code")]
@@ -192,7 +191,7 @@ struct HealthArgs {
     idle_days: u32,
 }
 
-pub async fn run() -> Result<(), Box<dyn Error>> {
+pub fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     let overrides = ConfigOverrides {
         embedding_batch_size: cli.embedding_batch_size,
@@ -338,7 +337,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             println!("schema version: {}", service.schema_version()?);
         }
         Command::Version => println!("gmem {}", env!("CARGO_PKG_VERSION")),
-        Command::Mcp => crate::mcp::run(overrides).await?,
         Command::Tui => crate::tui::run(overrides)?,
         #[cfg(feature = "code")]
         Command::Code(command) => run_code(command)?,

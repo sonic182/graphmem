@@ -1,11 +1,10 @@
 # CLI reference
 
-`gmem` is the human-facing CLI over the same SQLite store the MCP server
-(`gmem mcp`, see [docs/mcp.md](mcp.md)) uses. Every command opens the
+`gmem` is the CLI over the SQLite memory store. Every command opens the
 database at `~/.graphmem` by default; set `GRAPHMEM_HOME` to point at a
 different data directory (for example a separate dev store), and put
 `config.toml` there to configure embeddings (`[embedding]`, see
-[docs/mcp.md](mcp.md)) and retrieval tuning (`[retrieval]`, see the
+[docs/setup.md](setup.md#configuration)) and retrieval tuning (`[retrieval]`, see the
 [README](../README.md#configuration)). Run `gmem version` to print the installed
 binary version.
 
@@ -23,8 +22,7 @@ you quit; press `r` to reload changes made by another process.
 | `--retrieval-entity-anchor-weight <f>` | `GRAPHMEM_RETRIEVAL_ENTITY_ANCHOR_WEIGHT`, then `[retrieval] entity_anchor_weight` | Boost for entities named in the query. Must be in `[0, 1]`. |
 | `--retrieval-damping <f>` | `GRAPHMEM_RETRIEVAL_DAMPING`, then `[retrieval] damping` | Personalized PageRank damping. Must be in `(0, 1)`. |
 
-All six are accepted before or after the subcommand, and apply to `gmem mcp`
-too. Resolution is **per field**, highest priority first:
+All six are accepted before or after the subcommand. Resolution is **per field**, highest priority first:
 
 ```
 environment variable  >  command-line flag  >  config.toml  >  built-in default
@@ -46,9 +44,8 @@ Store a new narrative memory.
 | `--importance <0.0-1.0>` | `0.0` | How costly it would be for a future task to miss this. |
 | `--scope <scope>` (repeatable) | the current repo scope, or `global` outside a repo | Only the current repository and `global` may be attached. Foreign scopes reject the entire call. |
 
-The CLI cannot attach entities or relations to a memory, and there is no CLI
-equivalent of the `relate` tool — both are MCP-only (the `remember` tool's
-`entities`/`relations` fields, and the `relate` tool).
+The CLI cannot attach entities or relations to a memory, and there is no
+`relate` command yet.
 
 When embeddings are enabled, the memory's vector is computed and stored in
 the same transaction as the memory, loading the model on first use. If the
@@ -110,9 +107,8 @@ without it, the current repository plus `global`. `limit` is the model's
 
 Semantic recall (embeddings + graph context via Personalized PageRank). If
 embeddings are disabled, or the model fails to load, it reports the failure
-on stderr and falls back to SQLite FTS5 lexical ranking — the same fallback
-the MCP `recall` tool uses. Unlike `recall`, the CLI has no flag to force
-lexical search.
+on stderr and falls back to SQLite FTS5 lexical ranking. There is no flag to
+force lexical search.
 Each returned result updates `last_accessed_at` and increments `access_count`.
 Every search, including one that returns nothing, is also written to the recall
 log that [`gmem health`](#gmem-health) reads.
@@ -260,8 +256,7 @@ embeddings (correctly: the resulting vector is expected to be
 device-independent), so `gmem reembed` after only a `backend` change is a
 near-instant no-op, not a recompute.
 
-Not exposed as an MCP tool — this is a one-shot operator/maintenance action
-taken after a config change, not something an MCP client needs mid-session.
+This is a one-shot maintenance action taken after a config change.
 
 ## `gmem health`
 
@@ -277,7 +272,7 @@ The report has three parts:
 - **Totals**: memories that were never accessed (`access_count` is 0) and idle
   memories, overall and per `memory_type`.
 - **Recall log**: events recorded since schema version 2, grouped by `source`
-  (`cli` or `mcp`) and `kind` (`search` or `inspect`), with how many searches
+  (`cli`, or `mcp` for rows logged by older versions) and `kind` (`search` or `inspect`), with how many searches
   returned nothing and how many distinct memories were returned at least once.
   Events are recorded from the upgrade on, so older recalls are not counted.
 - **Stale paths**: memories whose `**Where**` section cites a file or directory
@@ -296,8 +291,7 @@ retrieval, not usefulness.
 
 Print the resolved database path and a health status line. Currently a
 fixed `status: healthy` if the database opened at all — there is no deeper
-check yet. Store counts are available via the `stats` MCP tool; there is no
-CLI equivalent.
+check yet. There is no command for store counts yet.
 
 ## `gmem code`
 
@@ -327,8 +321,12 @@ delete them only when no older binary uses them.
   if it changed. Imports are reported as written (quotes included where the
   language has them), cut at 160 characters, and not resolved to files. Only
   import forms the parser recognises are listed, even when coverage is
-  `complete`; see `code_imports` in [mcp.md](mcp.md#code-navigation-tools) for
-  the forms, and use text search for loading through other APIs.
+  `complete`. Listed forms include Rust `use` and `extern crate`;
+  JavaScript/TypeScript `import`, `export ... from`, `require()`, `import()`,
+  and `import x = require()`; Ruby `require`, `require_relative`, and `load`;
+  PHP `use`, `require`, and `include` (with `_once`); Bash `source` and `.`.
+  Use text search for loading through other APIs. Imports nested in functions
+  or modules are listed without their scope.
 - `gmem code find <QUERY> [--kind KIND] [--limit N]` refreshes the index, then
   prints `path:start-end<TAB>kind name` for each match, followed by
   tab-separated `in <parent>` when it is nested, `stale` or `missing` when the
@@ -349,10 +347,3 @@ gmem code outline lib/demo_web/components/core_components.ex
 gmem code find flash
 # lib/demo_web/components/core_components.ex:8-15	function flash/1	in DemoWeb.CoreComponents	def flash(assigns) do
 ```
-
-## `gmem mcp`
-
-Run the MCP server over stdio (newline-delimited JSON-RPC 2.0). See
-[docs/mcp.md](mcp.md) for the tool contract, and the `gmem-development`
-skill's `scripts/mcp_smoke.py` for a dependency-free way to smoke-test it by
-hand.

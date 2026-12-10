@@ -6,7 +6,7 @@
 
 Shared, local memory for coding agents. Keep project decisions across sessions
 and tools with SQLite storage, local semantic search, and linked entities.
-Claude Code, Codex, OpenCode, pi, and other MCP clients can share the same store.
+Claude Code, Codex, OpenCode, and pi agents can share the same store through the `gmem` CLI.
 
 Optional code tools find definitions, outline files, list imports, and compare
 symbols between Git revisions.
@@ -24,7 +24,6 @@ verifies the matching CPU binary, or reuses a working native `gmem` on your
 `PATH`. Package installation itself downloads no binary. After upgrading the
 package, run `gmem-install` again; separately installed binaries are not replaced.
 
-MCP clients that launch servers with `npx` can run `npx -y @sonic182/graphmem mcp`.
 The `graphmem` command downloads and verifies the binary on its first run; `gmem`
 never downloads anything on its own.
 
@@ -36,7 +35,7 @@ Linux releases require glibc 2.39 and OpenSSL 3. For other systems or CUDA,
 
 ## Use it with your coding agent
 
-Plugins include MCP registration, skills, and guidance to recall context before
+Plugins include skills and guidance to recall context before
 work and save durable decisions afterward.
 
 | Agent | Install |
@@ -52,19 +51,6 @@ startup; OpenCode prints an installer command if needed.
 
 See [plugin setup and troubleshooting](docs/plugins.md).
 
-For another MCP client, configure it to launch your installed binary:
-
-```json
-{
-  "mcpServers": {
-    "graphmem": {
-      "command": "/absolute/path/to/gmem",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
 ## CLI
 
 ```sh
@@ -73,29 +59,28 @@ gmem remember "Use nextest for integration tests" \
 gmem search "integration tests"
 gmem tokens --over-limit   # memories the embedding model truncates
 gmem tui
-gmem mcp
 ```
 
 Memories default to the current Git repository; `git` must be on `PATH`.
 Outside a repository, the default scope is `global`. Reads always include global
-memories; explicitly select other projects with `--scope` (CLI) or `scopes` (MCP).
+memories; explicitly select other projects with `--scope`.
 Writes are limited to the current repository and `global`, including updates and
-deletions. The MCP `list_scopes` tool discovers scopes and their write permissions;
-`list` pages through the memories of a selection.
+deletions. `gmem scopes` lists the scopes in the store;
+`gmem list` pages through the memories of a selection.
 Data lives in `~/.graphmem`; set `GRAPHMEM_HOME` to use another directory.
 
-[CLI reference](docs/cli.md) · [MCP tool reference](docs/mcp.md)
+[CLI reference](docs/cli.md)
 
 ## Code navigation (optional)
 
-Release binaries include these tools; source builds need `--features code`.
+Release binaries include these commands; source builds need `--features code`.
 
-| MCP tool | Purpose |
+| Command | Purpose |
 | --- | --- |
-| `find_symbol` | Find a definition and its source range |
-| `code_outline` | List a file's definitions and nesting |
-| `code_imports` | List declared imports |
-| `code_diff` | Compare symbols between Git revisions |
+| `gmem code find` | Find a definition and its source range |
+| `gmem code outline` | List a file's definitions and nesting |
+| `gmem code imports` | List declared imports |
+| `gmem code diff` | Compare symbols between Git revisions |
 
 ```sh
 gmem code find CodeService
@@ -104,9 +89,9 @@ gmem code imports src/application/code.rs
 gmem code diff origin/master
 ```
 
-These tools work on Git checkouts without an embedding model. They index
+These commands work on Git checkouts without an embedding model. They index
 definitions, not call sites or references; use `ast-grep` for those.
-Set `GRAPHMEM_CODE=off` to disable code tools.
+Set `GRAPHMEM_CODE=off` to disable the code commands.
 
 [Options and supported languages](docs/cli.md#gmem-code) ·
 [Benchmark results and limitations](docs/evaluation/code-tools-agent-benchmark.md)
