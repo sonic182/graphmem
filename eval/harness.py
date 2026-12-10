@@ -50,7 +50,14 @@ from budget import EvaluationLimitError, MatrixBudget, RunBudget
 from pricing import load_pricing, mean_cost
 from retry import LiteLLMRetryStrategy
 from score import load_gold, score_task
-from tools import RunMetrics, ToolOutputHook, make_gmem_tools, make_skill_tool, make_tools
+from tools import (
+    RunMetrics,
+    ToolOutputHook,
+    make_gmem_tools,
+    make_skill_tool,
+    make_tools,
+    warm_code_index,
+)
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_MODEL = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"
@@ -421,6 +428,10 @@ def main() -> int:
 
     if not os.environ.get("FIREWORKS_API_KEY") and args.model.startswith("fireworks"):
         return int(bool(sys.stderr.write("FIREWORKS_API_KEY is not set\n")) or 1)
+
+    if any(variant.startswith("gmem") for variant in variants):
+        print(f"indexing {args.repo} ...", flush=True)
+        warm_code_index(args.gmem, args.repo, args.gmem_home, args.gmem_max_files)
 
     units: list[tuple[int, dict, str]] = []
     for run in range(1, args.runs + 1):

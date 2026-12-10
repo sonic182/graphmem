@@ -6,7 +6,9 @@
 """Compare gmem recall quality with and without embeddings on multi-hop QA.
 
 Drives the `gmem` CLI (`--format json`, one process per call). Candidate
-paragraphs are stored as memories:
+paragraphs are stored as memories. The `repo:/eval/...` scope names below are
+logical labels: gmem only writes to the current Git repository and `global`,
+so each label maps to a temp `git init` directory (see further down):
 
 Corpus (--corpus):
   shared        every paragraph of every selected question, deduplicated, in
@@ -29,7 +31,8 @@ environment over that same store.
 gmem only writes to the current Git repository and `global`, so each scope is
 a throwaway `git init` directory under the home (`scopes/`); writes run with
 that directory as the working directory. The store is reset by deleting
-`memory.sqlite`, because `gmem flush` refuses a store holding other repos.
+`memory.sqlite*` and `scopes/`, because `gmem flush` refuses a store holding
+other repos.
 
 Each `gmem search` is a fresh process, so embedding-mode searches load the
 model per question (the MCP server kept it resident): same ranking, slower.
@@ -461,6 +464,24 @@ def embedding_model(home: Path) -> str:
     return config.get("embedding", {}).get("model") or DEFAULT_EMBEDDING_MODEL
 
 
+def check_embedding_model(store: Path, expected: str) -> None:
+    """Fail unless every embedding gmem just wrote is from `expected`.
+
+    `embedding_model` only resolves the name from the environment and config, so
+    a wrong guess would silently seed no cached vectors and mislabel the cache.
+    """
+    with closing(sqlite3.connect(store)) as db:
+        used = {
+            row[0] for row in db.execute("SELECT DISTINCT model FROM memory_embeddings")
+        }
+    if used != {expected}:
+        raise SystemExit(
+            f"gmem embedded with {sorted(used) or 'no model'}, expected {expected!r}; "
+            "set GRAPHMEM_EMBEDDING_MODEL (or [embedding] model in the home's config.toml) "
+            "to the model gmem uses"
+        )
+
+
 def parse_retrieval(text: str) -> dict[str, str]:
     """`damping=0.8,seed_top_k=10` -> GRAPHMEM_RETRIEVAL_* overrides; empty is gmem's config."""
     overrides = {}
@@ -793,6 +814,17 @@ def check_cli_round_trip(rows: list[dict]) -> None:
             raise AssertionError("exit code 3 was not reported")
         reset_store(home)
         assert not (home / "scopes").exists()
+        store = home / "memory.sqlite"
+        with closing(sqlite3.connect(store)) as db, db:
+            db.execute("CREATE TABLE memory_embeddings (model TEXT)")
+            db.execute("INSERT INTO memory_embeddings VALUES ('model-a')")
+        check_embedding_model(store, "model-a")
+        try:
+            check_embedding_model(store, "model-b")
+        except SystemExit as error:
+            assert "model-a" in str(error), error
+        else:
+            raise AssertionError("a model mismatch was accepted")
 
 
 def main() -> None:
@@ -840,7 +872,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--home",
-        help="GRAPHMEM_HOME to use, e.g. ~/.graphmem-dev. Its memory.sqlite is DELETED before "
+        help="GRAPHMEM_HOME to use, e.g. ~/.graphmem-dev. Its memory.sqlite* files and scopes/ "
+        "directory are DELETED before "
         "every dataset and graph run. Default: a fresh temp dir",
     )
     parser.add_argument(
@@ -955,6 +988,7 @@ def main() -> None:
                     started = time.monotonic()
                     summary = gmem.run(*batch_args, "reembed", embeddings=True).strip()
                     log(f"{label}: {summary} in {time.monotonic() - started:.1f}s")
+                    check_embedding_model(store, embedding_model(home))
                     if use_cache:
                         harvest_vectors(store)
                 for number, (config, overrides) in enumerate(configs):

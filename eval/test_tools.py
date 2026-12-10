@@ -10,7 +10,7 @@ import pytest
 import harness
 from budget import RunBudget
 from conftest import ScriptedModel, model_turn
-from tools import MAX_CHARS, RunMetrics
+from tools import MAX_CHARS, RunMetrics, warm_code_index
 
 
 def fake_gmem(tmp_path: Path, *, stdout: str = "", stderr: str = "", exit_code: int = 0) -> Path:
@@ -195,3 +195,19 @@ def test_shell_metrics_exclude_exit_metadata(
     assert result["content"][0]["text"] == "one\ntwo\n[exit 0]"
     assert metrics.source_lines_read == 2
     assert metrics.tool_output_chars == len(result["content"][0]["text"])
+
+
+def test_warm_code_index_indexes_the_checkout_with_the_run_environment(
+    eval_args: Namespace, tmp_path: Path
+) -> None:
+    gmem = fake_gmem(tmp_path)
+    warm_code_index(gmem, eval_args.repo, eval_args.gmem_home, 7)
+
+    (call,) = recorded_calls(tmp_path)
+    assert call["argv"] == ["code", "index", str(eval_args.repo)]
+    assert call["home"] == str(eval_args.gmem_home)
+    assert call["max_files"] == "7"
+
+    failing = fake_gmem(tmp_path, stderr="boom", exit_code=1)
+    with pytest.raises(RuntimeError, match="boom"):
+        warm_code_index(failing, eval_args.repo, eval_args.gmem_home, 7)

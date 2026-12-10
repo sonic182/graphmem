@@ -154,6 +154,28 @@ def make_tools(repo: Path, metrics: RunMetrics) -> list:
     return [shell, read_file]
 
 
+def code_environment(gmem_home: Path, max_files: int) -> dict[str, str]:
+    return os.environ | {
+        "GRAPHMEM_HOME": str(gmem_home),
+        "GRAPHMEM_CODE_MAX_FILES": str(max_files),
+    }
+
+
+def warm_code_index(gmem: Path, repo: Path, gmem_home: Path, max_files: int) -> None:
+    """Index ``repo`` once, so concurrent runs do not each wait on a cold index."""
+    completed = subprocess.run(
+        [str(gmem), "code", "index", str(repo)],
+        cwd=repo,
+        env=code_environment(gmem_home, max_files),
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=CODE_TIMEOUT_SECONDS,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"gmem code index failed: {completed.stderr.strip()}")
+
+
 def make_gmem_tools(gmem: Path, repo: Path, gmem_home: Path, max_files: int) -> list:
     """Build the gmem code tools: each one runs `gmem code <command>` in ``repo``.
 
@@ -161,10 +183,7 @@ def make_gmem_tools(gmem: Path, repo: Path, gmem_home: Path, max_files: int) -> 
     sees the same interface and, since both print the same text, the same
     output. Bad arguments and non-zero exits come back as tool errors.
     """
-    env = os.environ | {
-        "GRAPHMEM_HOME": str(gmem_home),
-        "GRAPHMEM_CODE_MAX_FILES": str(max_files),
-    }
+    env = code_environment(gmem_home, max_files)
 
     def run(command: str, options: list[str], *positionals: str) -> str:
         completed = subprocess.run(

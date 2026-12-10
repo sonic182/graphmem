@@ -93,6 +93,11 @@ uv run harness.py --repo ~/.cache/gmem-eval/openclaw-bench \
     --gmem ../target/release/gmem --runs 5 --jobs 8 --max-tokens 16384 --temperature 0
 ```
 
+Before the runs fan out, the harness indexes the checkout once with
+`gmem code index` (same `GRAPHMEM_HOME`), so concurrent runs do not each wait
+on a cold index. `gmem code` serializes index refreshes with a file lock, so
+this saves time and does not affect correctness.
+
 Every finished run is appended to the output file immediately, so a crash or a
 kill never loses completed work; `rescore.py` regenerates the summary from the
 partial file.
@@ -277,9 +282,11 @@ budget. Non-text content and success/error status are preserved.
   controlled for that policy. `rescore.py` requires preserved assistant turns
   and rejects inputs without them rather than guessing.
 
-- The stored matrices were produced with the MCP tools; the CLI tools return
-  the same text, but the runs have not been repeated, and the guided prompt no
-  longer carries the recall/remember paragraphs.
+- **Stored results are not directly comparable with new runs.** The stored
+  matrices, `gmem-guided` included, used the MCP transport and the older
+  guidance prompt, which still had the recall/remember paragraphs. The CLI
+  tools return the same text, but the guided prompt no longer carries those
+  paragraphs and nothing has been re-run, so treat new runs as a new baseline.
 - `control` and neutral `gmem` share the same system prompt, which does not
   mention gmem. `gmem-guided` additionally receives the shipped plugin guidance
   and the skill loader.
