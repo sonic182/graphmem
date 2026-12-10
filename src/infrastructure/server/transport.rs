@@ -246,7 +246,7 @@ fn connect_tcp(endpoint: &str, timeout: Option<Duration>) -> io::Result<TcpStrea
         .filter(|address: &SocketAddr| address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
         .ok_or_else(|| {
             io::Error::new(
-                io::ErrorKind::InvalidData,
+                io::ErrorKind::InvalidInput,
                 format!("the server endpoint {endpoint:?} is not 127.0.0.1:<port>"),
             )
         })?;

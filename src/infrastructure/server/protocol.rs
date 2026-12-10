@@ -9,6 +9,11 @@ use super::ServerError;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// The most an unauthenticated connection may send: a `hello` with its token.
+pub const MAX_PREAUTH_FRAME_BYTES: usize = 4 * 1024;
+pub const AUTH_REQUIRED: &str =
+    "authentication required: the first request must be hello with the token";
+pub const INVALID_TOKEN: &str = "invalid token";
 /// Most texts one `embed` request may carry; clients split larger batches.
 pub const MAX_EMBED_TEXTS: usize = 256;
 /// Estimate of the most bytes one embedding value takes in a JSON reply,
@@ -123,6 +128,13 @@ pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> Result<()
 /// Returns `None` when the peer closed the stream between frames. A declared
 /// length over the limit is rejected before any payload is read.
 pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError> {
+    read_frame_up_to(reader, MAX_FRAME_BYTES)
+}
+
+pub fn read_frame_up_to(
+    reader: &mut impl Read,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ServerError> {
     let mut header = [0u8; 4];
     match reader.read_exact(&mut header) {
         Ok(()) => {}
@@ -130,7 +142,7 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError
         Err(error) => return Err(error.into()),
     }
     let length = u32::from_be_bytes(header) as usize;
-    if length > MAX_FRAME_BYTES {
+    if length > max_bytes {
         return Err(ServerError::FrameTooLarge(length));
     }
     let mut payload = vec![0u8; length];

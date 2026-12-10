@@ -53,15 +53,22 @@ impl ServerInfo {
         }
     }
 
-    /// `NotFound` when there is no file, `InvalidData` when it cannot be used.
+    /// `NotFound` when there is no file, `InvalidData` when it cannot be parsed.
     pub fn read(paths: &ServerPaths) -> io::Result<Self> {
         let bytes = fs::read(&paths.info)?;
         serde_json::from_slice(&bytes).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{} is not valid: {error}", paths.info.display()),
+                format!("{} is unreadable: {error}", paths.info.display()),
             )
         })
+    }
+
+    /// The pid of a file that does not parse as a whole, so that a server
+    /// whose `server.json` is damaged is not mistaken for a dead one.
+    pub fn read_pid(paths: &ServerPaths) -> Option<u32> {
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&paths.info).ok()?).ok()?;
+        u32::try_from(value.get("pid")?.as_u64()?).ok()
     }
 
     /// Writes a temporary file (owner-only on Unix) and renames it into place,

@@ -29,7 +29,7 @@ pub enum ServerError {
     Io(#[from] io::Error),
     #[error("server protocol error: {0}")]
     Protocol(String),
-    #[error("frame of {0} bytes exceeds the 8 MiB limit")]
+    #[error("frame of {0} bytes exceeds the size limit")]
     FrameTooLarge(usize),
     #[error("the server closed the connection without answering")]
     Closed,
@@ -49,7 +49,7 @@ impl ServerError {
             Self::Io(error) => matches!(
                 error.kind(),
                 io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
+                    | io::ErrorKind::InvalidInput
                     | io::ErrorKind::ConnectionRefused
                     | io::ErrorKind::ConnectionReset
                     | io::ErrorKind::BrokenPipe
@@ -76,13 +76,13 @@ impl ServerError {
         }
     }
 
-    /// Whether the endpoint is missing, unusable or refuses, as opposed to
+    /// Whether the endpoint is missing, not a loopback address or refuses, as opposed to
     /// hanging up.
     pub(crate) fn endpoint_is_dead(&self) -> bool {
         matches!(self, Self::Io(error) if matches!(
             error.kind(),
             io::ErrorKind::NotFound
-                | io::ErrorKind::InvalidData
+                | io::ErrorKind::InvalidInput
                 | io::ErrorKind::ConnectionRefused
         ))
     }

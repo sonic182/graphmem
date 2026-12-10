@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `gmem server` and the embedding server client now work on Windows: the server
+  listens on TCP at 127.0.0.1 (ephemeral port) and requires a random token in
+  the first `hello` of each connection. Linux and macOS keep the Unix domain
+  socket.
+
+### Changed
+
+- A running embedding server is described by `$GRAPHMEM_HOME/server.json`
+  (pid, protocol, version, transport, endpoint, token for TCP, start time)
+  instead of `server.pid`; see [docs/cli.md](docs/cli.md#gmem-server).
+
 ## [0.19.0-beta.1] - 2026-12-10
 
 This is a prerelease: it is published as a GitHub prerelease and is not the
@@ -18,17 +31,14 @@ commands.
 ### Added
 
 - `gmem server start|stop|restart|status|run`: an optional resident process
-  that computes embeddings over a Unix domain socket (Linux and macOS) or TCP
-  on 127.0.0.1 with a random token (Windows), with a length-prefixed JSON
-  protocol, a lazy model load, and an idle exit after 5 minutes. A running
-  server is described by `$GRAPHMEM_HOME/server.json` (pid, protocol, version,
-  transport, endpoint, token for TCP, start time); see
-  [docs/cli.md](docs/cli.md#gmem-server).
+  that computes embeddings over a Unix domain socket (Linux and macOS), with a
+  length-prefixed JSON protocol, a lazy model load, and an idle exit after 5
+  minutes; see [docs/cli.md](docs/cli.md#gmem-server).
 - Commands that embed use a running `gmem server` when its backend, model,
   revision and version match, and otherwise (or if the server fails) load the
   model in-process; mismatches and failures print one warning, and a
   long-lived process that began with a server looks for it again after 30
-  seconds (one that began without `server.json` stays in-process).
+  seconds (one that began without a socket stays in-process).
   `remember` and `update` embed before opening their transaction.
   `GRAPHMEM_SERVER=off` bypasses the server. The server is never
   started automatically.

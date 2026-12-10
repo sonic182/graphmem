@@ -188,17 +188,22 @@ fn start_status_and_stop_manage_the_server_files() {
     assert_eq!(code(&home.gmem(&["server", "stop"])), 0);
 }
 
-#[test]
-fn start_replaces_the_files_of_a_dead_server() {
-    let home = Home::new();
-    let paths = home.paths();
+fn dead_pid() -> u32 {
     let mut child = Command::new(env!("CARGO_BIN_EXE_gmem"))
         .arg("--help")
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let dead_pid = child.id();
+    let pid = child.id();
     child.wait().unwrap();
+    pid
+}
+
+#[test]
+fn start_replaces_the_files_of_a_dead_server() {
+    let home = Home::new();
+    let paths = home.paths();
+    let dead_pid = dead_pid();
     let closed_port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -478,6 +483,9 @@ fn a_tcp_server_publishes_a_token_and_demands_it_in_hello() {
     let (answer, closed) = raw_exchange(&home, &frame(r#"{"protocol":1,"op":"ping"}"#));
     assert!(answer.contains("authentication required"), "{answer}");
     assert!(closed);
+    let (answer, closed) = raw_exchange(&home, &5000u32.to_be_bytes());
+    assert!(answer.contains("exceeds"), "{answer}");
+    assert!(closed);
 
     let paths = home.paths();
     let mut client = server::connect(&paths, Some(Duration::from_secs(5))).unwrap();
@@ -486,6 +494,99 @@ fn a_tcp_server_publishes_a_token_and_demands_it_in_hello() {
     let stopped = home.gmem(&["server", "stop"]);
     assert_eq!(code(&stopped), 0, "{stopped:?}");
     assert!(!paths.info.exists());
+}
+
+#[test]
+fn silent_unauthenticated_connections_cannot_starve_a_tcp_server() {
+    let home = Home::new();
+    let tcp = [("GRAPHMEM_SERVER_TRANSPORT", "tcp")];
+    assert_eq!(code(&home.gmem_with(&tcp, &["server", "start"])), 0);
+    let paths = home.paths();
+    let silent: Vec<_> = (0..24)
+        .filter_map(|_| server::connect(&paths, Some(Duration::from_secs(5))).ok())
+        .collect();
+    assert!(silent.len() >= 20);
+
+    let started = Instant::now();
+    let mut client = loop {
+        let attempt = server::connect(&paths, Some(Duration::from_secs(5)))
+            .map_err(|error| error.to_string())
+            .and_then(|mut client| client.hello().map(|_| client).map_err(|e| e.to_string()));
+        match attempt {
+            Ok(client) => break client,
+            Err(error) => {
+                assert!(started.elapsed() < Duration::from_secs(4), "{error}");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    client.shutdown().unwrap();
+    drop(silent);
+    wait_until("the server stops", || !paths.info.exists());
+}
+
+#[test]
+fn a_damaged_server_json_never_deletes_a_live_servers_files() {
+    let home = Home::new();
+    let paths = home.paths();
+    assert_eq!(code(&home.gmem(&["server", "start"])), 0);
+    let original = fs::read(&paths.info).unwrap();
+    let pid = home.server_pid().unwrap();
+
+    // `stop` may still signal a pid it can verify, so it only runs without one.
+    let damaged_files = [
+        (
+            format!(r#"{{"pid":{pid},"endpoint":5}}"#),
+            vec!["status", "start"],
+        ),
+        ("{".to_owned(), vec!["status", "start", "stop"]),
+    ];
+    for (damaged, commands) in damaged_files {
+        fs::write(&paths.info, &damaged).unwrap();
+        for command in commands {
+            let output = home.gmem(&["server", command]);
+            assert_ne!(code(&output), 0, "{command}: {output:?}");
+            assert_ne!(code(&output), 3, "{command}: {output:?}");
+            assert!(
+                stderr(&output).contains("unreadable"),
+                "{}",
+                stderr(&output)
+            );
+            assert_eq!(fs::read_to_string(&paths.info).unwrap(), damaged);
+        }
+    }
+    fs::write(&paths.info, original).unwrap();
+    assert_eq!(code(&home.gmem(&["server", "status"])), 0);
+
+    let gone = Home::new();
+    fs::write(
+        &gone.paths().info,
+        format!(r#"{{"pid":{},"endpoint":5}}"#, dead_pid()),
+    )
+    .unwrap();
+    assert_eq!(code(&gone.gmem(&["server", "status"])), 3);
+    assert!(!gone.paths().info.exists());
+}
+
+#[test]
+fn a_token_refused_at_the_files_own_endpoint_marks_the_server_files_stale() {
+    let home = Home::new();
+    let paths = home.paths();
+    let tcp = [("GRAPHMEM_SERVER_TRANSPORT", "tcp")];
+    assert_eq!(code(&home.gmem_with(&tcp, &["server", "start"])), 0);
+    let original = home.info().unwrap();
+
+    let mut stale = original.clone();
+    stale.pid = dead_pid();
+    stale.token = Some("not the token".to_owned());
+    stale.write(&paths).unwrap();
+    assert_eq!(code(&home.gmem(&["server", "status"])), 3);
+    assert!(!paths.info.exists());
+
+    original.write(&paths).unwrap();
+    let stopped = home.gmem(&["server", "stop"]);
+    assert_eq!(code(&stopped), 0, "{stopped:?}");
+    assert!(stdout(&stopped).starts_with("stopped: pid "));
 }
 
 #[test]
@@ -772,8 +873,21 @@ fn fake_server(
             let (config, backend, asked) = (config.clone(), backend.clone(), asked.clone());
             let served = served.clone();
             thread::spawn(move || {
+                let mut authenticated = false;
                 while let Ok(Some(frame)) = protocol::read_frame(&mut stream) {
-                    match protocol::parse_request(&frame).unwrap() {
+                    let request = protocol::parse_request(&frame).unwrap();
+                    if let protocol::Request::Hello { token } = &request {
+                        authenticated = token.as_deref() == Some("fake");
+                    }
+                    if !authenticated {
+                        let message = "authentication required".to_owned();
+                        let _ = protocol::write_frame(
+                            &mut stream,
+                            &protocol::Response::Error { message },
+                        );
+                        return;
+                    }
+                    match request {
                         protocol::Request::Embed { texts, .. } => {
                             let _ = asked.send(());
                             let Some(served) = &served else {

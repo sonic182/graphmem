@@ -413,8 +413,18 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 let (model, seen) = (model.clone(), seen.clone());
                 thread::spawn(move || {
+                    let mut authenticated = false;
                     while let Ok(Some(frame)) = read_frame(&mut stream) {
-                        let (response, hang_up) = match parse_request(&frame).unwrap() {
+                        let request = parse_request(&frame).unwrap();
+                        if let Request::Hello { token } = &request {
+                            authenticated = token.as_deref() == Some("fake");
+                        }
+                        if !authenticated {
+                            let message = "authentication required".to_owned();
+                            let _ = write_frame(&mut stream, &Response::Error { message });
+                            return;
+                        }
+                        let (response, hang_up) = match request {
                             Request::Embed { texts, .. } => {
                                 let index = {
                                     let mut seen = seen.lock().unwrap();

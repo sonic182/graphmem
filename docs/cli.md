@@ -424,7 +424,8 @@ file private: `status` never prints it.
 On Windows the transport is TCP on 127.0.0.1 with an ephemeral port. The first
 request on every connection must be a `hello` carrying the token
 (`{"op":"hello","token":"..."}`); it is compared in constant time, and a
-missing or wrong token gets an error frame and the connection is closed. The
+missing or wrong token gets an error frame and the connection is closed. Until
+the token is accepted a connection has about 1 second and 4 KiB per frame. The
 `gmem` client sends it on its own. Unix connections need no token (the socket
 is `0600`), and a token sent there is ignored. `GRAPHMEM_SERVER_TRANSPORT=tcp`
 makes a Unix server listen on TCP as well, so the token path can be tested on
@@ -436,7 +437,9 @@ signal to ask a process to stop, and gmem does not kill a process it could not
 talk to: if the server does not answer, `stop` reports its pid and suggests
 `taskkill /PID <pid>`. A server that crashed leaves a `server.json` whose port
 refuses connections; Windows can take a few seconds to report that, after which
-the files are replaced like any stale server's.
+the files are replaced like any stale server's. A `server.json` that cannot be
+parsed is treated as stale only when the pid in it is not a live gmem server;
+otherwise the commands report it as unreadable and delete nothing.
 
 The server reads its model and backend from the same environment variables and
 `config.toml` as other commands; `start` passes `--embedding-batch-size` on to

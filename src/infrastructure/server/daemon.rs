@@ -22,9 +22,9 @@ use crate::infrastructure::{
 use super::{
     ServerError,
     protocol::{
-        ASSUMED_DIMENSIONS, Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS,
-        MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, TextKind, parse_request, read_frame,
-        write_frame,
+        ASSUMED_DIMENSIONS, AUTH_REQUIRED, Embedded, Hello, INVALID_TOKEN, JSON_BYTES_PER_VALUE,
+        MAX_EMBED_TEXTS, MAX_FRAME_BYTES, MAX_PREAUTH_FRAME_BYTES, PROTOCOL_VERSION, Request,
+        Response, TextKind, parse_request, read_frame_up_to, write_frame,
     },
     transport::{Listener, Stream},
 };
@@ -35,6 +35,9 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 const IDLE_CONNECTION: Duration = Duration::from_secs(5);
 /// Once a frame has started, all of it must arrive within this long.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Before its token is accepted a connection gets this long for everything, so
+/// strangers on the loopback port cannot hold connection slots.
+const PREAUTH_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections that may use every op.
@@ -313,6 +316,7 @@ fn busy() -> Response {
 struct Deadline<'a> {
     stream: &'a mut Stream,
     deadline: Instant,
+    frame_timeout: Duration,
     started: bool,
 }
 
@@ -326,18 +330,27 @@ impl Read for Deadline<'_> {
         let count = self.stream.read(buffer)?;
         if count > 0 && !self.started {
             self.started = true;
-            self.deadline = Instant::now() + FRAME_TIMEOUT;
+            self.deadline = Instant::now() + self.frame_timeout;
         }
         Ok(count)
     }
 }
 
-fn read_request(stream: &mut Stream) -> Result<Option<Vec<u8>>, ServerError> {
-    read_frame(&mut Deadline {
-        stream,
-        deadline: Instant::now() + IDLE_CONNECTION,
-        started: false,
-    })
+fn read_request(stream: &mut Stream, authenticated: bool) -> Result<Option<Vec<u8>>, ServerError> {
+    let (idle, frame, max_bytes) = if authenticated {
+        (IDLE_CONNECTION, FRAME_TIMEOUT, MAX_FRAME_BYTES)
+    } else {
+        (PREAUTH_TIMEOUT, PREAUTH_TIMEOUT, MAX_PREAUTH_FRAME_BYTES)
+    };
+    read_frame_up_to(
+        &mut Deadline {
+            stream,
+            deadline: Instant::now() + idle,
+            frame_timeout: frame,
+            started: false,
+        },
+        max_bytes,
+    )
 }
 
 fn error_frame(message: impl Into<String>) -> Response {
@@ -353,13 +366,13 @@ fn authenticate(state: &State, request: &Request) -> Result<(), &'static str> {
         return Ok(());
     };
     let Request::Hello { token } = request else {
-        return Err("authentication required: the first request must be hello with the token");
+        return Err(AUTH_REQUIRED);
     };
     let given = token.as_deref().unwrap_or_default();
     match tokens_match(expected, given) {
         true => Ok(()),
-        false if token.is_none() => Err("authentication required: hello needs the token"),
-        false => Err("invalid token"),
+        false if token.is_none() => Err(AUTH_REQUIRED),
+        false => Err(INVALID_TOKEN),
     }
 }
 
@@ -375,9 +388,9 @@ fn connection(state: &State, mut stream: Stream, reserved: bool, _slot: Connecti
     if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
         return;
     }
-    let mut authenticated = false;
+    let mut authenticated = state.token.is_none();
     loop {
-        let request = match read_request(&mut stream) {
+        let request = match read_request(&mut stream, authenticated) {
             Ok(Some(frame)) => parse_request(&frame),
             Ok(None) | Err(ServerError::Io(_)) => return,
             Err(error) => Err(error),

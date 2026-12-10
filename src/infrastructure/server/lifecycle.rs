@@ -16,6 +16,7 @@ use super::{
     daemon::{install_signal_handlers, serve},
     info::new_token,
     process,
+    protocol::{AUTH_REQUIRED, INVALID_TOKEN},
     transport::{Kind, Listener},
 };
 
@@ -42,7 +43,8 @@ enum Probe {
     Running(Hello),
     /// Nothing listens at the endpoint (no `server.json`, or it refuses).
     NotRunning,
-    /// Something accepted and then hung up; `server.json` must confirm it is dead.
+    /// Something accepted and then hung up or refused the token; `server.json`
+    /// must confirm its pid is dead.
     Dropped,
 }
 
@@ -50,6 +52,11 @@ enum Probe {
 /// means no server; one that accepts but does not answer in time is an error. Callers
 /// that delete files probe again under the lock first.
 fn probe(paths: &ServerPaths) -> Result<Probe, ServerError> {
+    if let Err(error) = ServerInfo::read(paths)
+        && error.kind() == io::ErrorKind::InvalidData
+    {
+        return unreadable(paths, error);
+    }
     match connect(paths, Some(PROBE_TIMEOUT)).and_then(|mut client| client.hello()) {
         Ok(hello) => Ok(Probe::Running(hello)),
         Err(error) if error.server_is_gone() => Ok(if error.endpoint_is_dead() {
@@ -57,7 +64,29 @@ fn probe(paths: &ServerPaths) -> Result<Probe, ServerError> {
         } else {
             Probe::Dropped
         }),
+        // The file's own endpoint does not accept the file's token: another
+        // process holds the port, or the file is stale.
+        Err(ServerError::Remote(message))
+            if message == AUTH_REQUIRED || message == INVALID_TOKEN =>
+        {
+            Ok(Probe::Dropped)
+        }
         Err(error) => Err(error),
+    }
+}
+
+/// A `server.json` that does not parse is only stale when the pid in it, if
+/// any can be read, is not a live gmem server; otherwise nothing is deleted.
+fn unreadable(paths: &ServerPaths, error: io::Error) -> Result<Probe, ServerError> {
+    match ServerInfo::read_pid(paths) {
+        Some(pid)
+            if pid > 1 && (!process::alive(pid) || process::is_gmem_server(pid) == Some(false)) =>
+        {
+            Ok(Probe::NotRunning)
+        }
+        _ => Err(ServerError::Failed(format!(
+            "{error}; if no gmem server is running, remove the file"
+        ))),
     }
 }
 
@@ -81,7 +110,7 @@ fn clear_stale(paths: &ServerPaths, probe: &Probe) -> Result<(), ServerError> {
         && process::is_gmem_server(pid) != Some(false)
     {
         return Err(ServerError::Failed(format!(
-            "the server (pid {pid}) closed the connection but is still alive; \
+            "the server (pid {pid}) did not accept the connection but is still alive; \
              not removing its files"
         )));
     }
@@ -276,7 +305,7 @@ fn stop_unresponsive(paths: &ServerPaths, cause: ServerError) -> Result<StopOutc
 fn wait_until_gone(paths: &ServerPaths, timeout: Duration) -> bool {
     let started = Instant::now();
     while started.elapsed() < timeout {
-        // Errors are expected while the server closes its socket.
+        // Errors are expected while the server is shutting down.
         if matches!(probe(paths), Ok(Probe::NotRunning)) && !paths.info.exists() {
             return true;
         }
@@ -286,7 +315,7 @@ fn wait_until_gone(paths: &ServerPaths, timeout: Duration) -> bool {
 }
 
 fn read_pid(paths: &ServerPaths) -> Option<u32> {
-    ServerInfo::read(paths).ok().map(|info| info.pid)
+    ServerInfo::read_pid(paths)
 }
 
 /// Signals only the pid `server.json` names. A process that is already gone is
