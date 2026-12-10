@@ -88,3 +88,7 @@ gmem update <id> --content "<full replacement text>" --importance 0.7
 Fields you leave out keep their stored value; `--type` replaces the category. Scopes cannot be changed. Changed content is re-embedded in the same transaction. To rewrite a long memory, read it with `gmem show <id> --format json`, edit the `memory.content` field, and pipe the JSON back with `gmem update <id> --json -`.
 
 `gmem show <id>` confirms a memory's content before `gmem forget <id>`. `forget` permanently deletes one narrative memory and does not remove graph entities or relations. Pass the same `--scope` to `show`, `update` and `forget` that you used to find a memory in another repository. Exit code 3 means the id does not exist in the selected scopes.
+
+## Slow recalls
+
+Each `gmem` call loads the embedding model unless the user runs the optional server (`gmem server start`, a user decision; do not start it yourself). To check, run `gmem server status` (exit 3 means none is running). `GRAPHMEM_SERVER=off` makes a command ignore the server, which isolates server problems when debugging.

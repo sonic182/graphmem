@@ -76,6 +76,10 @@ Data lives in `~/.graphmem`; set `GRAPHMEM_HOME` to use another directory.
 
 [CLI reference](docs/cli.md)
 
+## Keeping the model loaded
+
+An optional local server (`gmem server start`) keeps the embedding model in memory, so searches skip the model load. The CLI uses it automatically when it is running and falls back otherwise. See [Keeping the model loaded](docs/setup.md#keeping-the-model-loaded) and the [server reference](docs/cli.md#gmem-server).
+
 ## Code navigation (optional)
 
 Release binaries include these commands; source builds need `--features code`.
