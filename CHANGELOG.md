@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dev and test builds keep line tables only for the crate and no debug info
+  for dependencies, which cuts incremental test builds from about 47 s to 6 s.
 - The release workflow accepts SemVer prerelease tags such as `0.19.0-alpha.1`
   and publishes them as GitHub prereleases.
 - Release builds now use fat LTO, one codegen unit, and stripped symbols, and

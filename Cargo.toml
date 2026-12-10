@@ -81,3 +81,9 @@ tree-sitter-scss-windows = { package = "tree-sitter-scss", git = "https://github
 strip = true
 lto = true
 codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
