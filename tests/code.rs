@@ -1402,6 +1402,10 @@ fn recovering_a_corrupt_index_discards_its_leftover_wal() {
     assert_eq!(check, "ok");
 }
 
+/// Longer than the index's 5 second busy timeout, so a single wait cannot pass.
+#[cfg(unix)]
+const HOLD_PAST_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
 #[cfg(unix)]
 #[test]
 fn recovery_waits_for_a_process_still_holding_the_index() {
@@ -1427,7 +1431,7 @@ fn recovery_waits_for_a_process_still_holding_the_index() {
     let output = std::thread::scope(|scope| {
         let recovery =
             scope.spawn(|| sandbox.gmem(&sandbox.repo, &["code", "find", "load_config"]));
-        std::thread::sleep(std::time::Duration::from_secs(7));
+        std::thread::sleep(HOLD_PAST_BUSY_TIMEOUT);
         drop(holder);
         recovery.join().expect("gmem thread finishes")
     });
@@ -1439,6 +1443,10 @@ fn recovery_waits_for_a_process_still_holding_the_index() {
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+    );
+    assert_eq!(
+        sandbox.run(&["code", "find", "load_config"]),
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 
