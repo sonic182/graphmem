@@ -7,8 +7,9 @@ use clap::{Args, Parser, Subcommand};
 use graphmem::{
     EntityReference, GraphDirection, Memory, Scope, SearchResult,
     application::{
-        GraphDetails, GraphRequest, HealthOptions, HealthReport, MemoryDetails, MemoryService,
-        RememberRequest,
+        DEFAULT_GRAPH_DEPTH, DEFAULT_GRAPH_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_RECALL_LIMIT,
+        GraphDetails, GraphRequest, HealthOptions, HealthReport, ListRequest, MemoryDetails,
+        MemoryService, RecallRequest, RememberRequest,
     },
     infrastructure::config::{ConfigOverrides, RetrievalOverrides},
 };
@@ -107,7 +108,7 @@ enum CodeCommand {
         query: String,
         #[arg(long)]
         kind: Option<String>,
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = graphmem::application::code::DEFAULT_FIND_LIMIT)]
         limit: usize,
     },
 }
@@ -127,7 +128,7 @@ struct RememberArgs {
 struct ListArgs {
     #[arg(long = "scope")]
     scopes: Vec<String>,
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = DEFAULT_LIST_LIMIT)]
     limit: usize,
     /// Memories to skip, for paging.
     #[arg(long, default_value_t = 0)]
@@ -162,7 +163,7 @@ struct SearchArgs {
     query: String,
     #[arg(long = "scope")]
     scopes: Vec<String>,
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = DEFAULT_RECALL_LIMIT)]
     limit: usize,
 }
 
@@ -170,11 +171,11 @@ struct SearchArgs {
 struct GraphArgs {
     kind: String,
     name: String,
-    #[arg(long, default_value = "both")]
+    #[arg(long, default_value_t = GraphDirection::Both.to_string())]
     direction: String,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = DEFAULT_GRAPH_DEPTH)]
     max_depth: usize,
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = DEFAULT_GRAPH_LIMIT)]
     limit: usize,
 }
 
@@ -214,11 +215,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 entities: Vec::new(),
                 relations: Vec::new(),
             })?;
-            println!("remembered: {}", memory.id);
+            print_warnings(&memory.warnings);
+            println!("remembered: {}", memory.memory.id);
         }
         Command::List(args) => {
             let service = MemoryService::open_default(overrides)?;
-            print_memories(service.list_page(&args.scopes, None, args.limit, args.offset)?);
+            print_memories(service.list(&ListRequest {
+                scopes: args.scopes,
+                limit: args.limit,
+                offset: args.offset,
+                ..ListRequest::default()
+            })?);
         }
         Command::Show(args) => {
             let mut service = MemoryService::open_default(overrides)?;
@@ -247,36 +254,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         Command::Search(args) => {
             let mut service = MemoryService::open_default(overrides)?;
-            let results = service.search_scopes(&args.query, &args.scopes, args.limit)?;
-            print_search_results(results);
+            let recalled = service.recall(&RecallRequest {
+                scopes: args.scopes,
+                limit: args.limit,
+                ..RecallRequest::new(args.query)
+            })?;
+            print_warnings(&recalled.warnings);
+            print_search_results(recalled.results);
         }
         Command::Graph(args) => {
-            if !(1..=3).contains(&args.max_depth) {
-                return Err(std::io::Error::other("max_depth must be between 1 and 3").into());
-            }
-            if !(1..=100).contains(&args.limit) {
-                return Err(std::io::Error::other("limit must be between 1 and 100").into());
-            }
-            let direction = match args.direction.as_str() {
-                "incoming" => GraphDirection::Incoming,
-                "outgoing" => GraphDirection::Outgoing,
-                "both" => GraphDirection::Both,
-                _ => {
-                    return Err(std::io::Error::other(
-                        "direction must be incoming, outgoing, or both",
-                    )
-                    .into());
-                }
-            };
+            let direction = args
+                .direction
+                .parse::<GraphDirection>()
+                .map_err(std::io::Error::other)?;
             let service = MemoryService::open_default(overrides)?;
             let details = service.graph(GraphRequest {
-                entity: EntityReference {
-                    kind: args.kind,
-                    name: args.name,
-                },
                 direction,
                 max_depth: args.max_depth,
                 limit: args.limit,
+                ..GraphRequest::new(EntityReference {
+                    kind: args.kind,
+                    name: args.name,
+                })
             })?;
             print_graph_details(details);
         }
@@ -346,7 +345,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
 #[cfg(feature = "code")]
 fn run_code(command: CodeCommand) -> Result<(), Box<dyn Error>> {
-    let Some(mut service) = graphmem::application::code::CodeService::open_default()? else {
+    use graphmem::application::code;
+
+    let Some(mut service) = code::CodeService::open_default()? else {
         return Err("code tools are disabled ([code] enabled = false or GRAPHMEM_CODE=off)".into());
     };
     let directory = std::env::current_dir()?;
@@ -376,16 +377,16 @@ fn run_code(command: CodeCommand) -> Result<(), Box<dyn Error>> {
         }
         CodeCommand::Outline { file, depth } => {
             let outline = service.outline(&directory, &file)?;
-            print!("{}", outline.to_text(depth, 0, usize::MAX));
+            print!("{}", outline.to_text(depth, 0, code::UNLIMITED));
         }
         CodeCommand::Imports { file } => {
             let outline = service.outline(&directory, &file)?;
-            print!("{}", outline.imports_text(0, usize::MAX));
+            print!("{}", outline.imports_text(0, code::UNLIMITED));
         }
         CodeCommand::Diff { base, head } => {
             print!(
                 "{}",
-                graphmem::application::code::diff(&directory, &base, &head, usize::MAX)?.to_text()
+                code::diff(&directory, &base, &head, code::UNLIMITED)?.to_text()
             );
         }
         CodeCommand::Find { query, kind, limit } => {
@@ -394,6 +395,12 @@ fn run_code(command: CodeCommand) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
 }
 
 fn print_memories(memories: Vec<Memory>) {

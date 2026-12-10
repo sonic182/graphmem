@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{ApplicationError, Result};
+use super::{ApplicationError, MemoryService, Result};
 use crate::infrastructure::repository::git_repository;
 
 pub(super) fn is_writable(scope: &str, current: &str) -> bool {
@@ -60,4 +60,44 @@ pub(super) fn resolve(scopes: &[String], default_scope: &str) -> Result<Vec<Stri
         }
     }
     Ok(resolved)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScopeEntry {
+    pub name: String,
+    pub is_current: bool,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScopeListing {
+    pub current_scope: String,
+    pub scopes: Vec<ScopeEntry>,
+}
+
+impl MemoryService {
+    /// Stored scopes plus the current scope and global, even when empty, sorted by name.
+    pub fn scope_listing(&self) -> Result<ScopeListing> {
+        let mut names = self
+            .scopes()?
+            .into_iter()
+            .map(|scope| scope.name)
+            .collect::<Vec<_>>();
+        names.push(self.default_scope.clone());
+        names.push("global".to_owned());
+        names.sort();
+        names.dedup();
+        let scopes = names
+            .into_iter()
+            .map(|name| ScopeEntry {
+                is_current: name == self.default_scope,
+                writable: is_writable(&name, &self.default_scope),
+                name,
+            })
+            .collect();
+        Ok(ScopeListing {
+            current_scope: self.default_scope.clone(),
+            scopes,
+        })
+    }
 }
