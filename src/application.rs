@@ -308,6 +308,12 @@ impl MemoryService {
                 Err(error) => outcomes[index] = Some(Err(error.to_string())),
             }
         }
+        if writable.is_empty() {
+            return Ok(BulkRemember {
+                outcomes: outcomes.into_iter().flatten().collect(),
+                warnings: Vec::new(),
+            });
+        }
         let Self {
             database,
             embedding_config,
@@ -1056,28 +1062,57 @@ fn write_with_vectors<M: EmbeddingModel, T>(
     }))
 }
 
+/// Embedding failures in a row after which the rest of a batch is not retried:
+/// the model or server is down, and each retry would only wait out a timeout.
+const SYSTEMIC_EMBEDDING_FAILURES: usize = 3;
+
 /// One batch of [`MemoryService::remember_many`]: planned, embedded and
 /// stored through [`write_with_vectors`]. If the model fails on the batch, each
-/// memory is tried on its own so the one it cannot embed is the one reported.
+/// memory is tried on its own so the one it cannot embed is the one reported,
+/// until it keeps failing and the rest of the batch is reported without a try.
 fn remember_batch<M: EmbeddingModel>(
     database: &mut Database,
     embedder: Option<&M>,
     drafts: &[NewMemory<'_>],
 ) -> Vec<std::result::Result<Memory, String>> {
-    let written = write_with_vectors(embedder, |sink| {
-        database.remember_many_with_vectors(drafts, sink)
-    });
-    match written {
-        Ok(outcomes) => outcomes
-            .into_iter()
-            .map(|outcome| outcome.map_err(|error| error.to_string()))
-            .collect(),
-        Err(SemanticError::Embedding(_)) if drafts.len() > 1 => drafts
-            .chunks(1)
-            .flat_map(|draft| remember_batch(database, embedder, draft))
-            .collect(),
-        Err(error) => drafts.iter().map(|_| Err(error.to_string())).collect(),
+    let error = match write_batch(database, embedder, drafts) {
+        Ok(outcomes) => return outcomes,
+        Err(SemanticError::Embedding(error)) if drafts.len() > 1 => error,
+        Err(error) => return drafts.iter().map(|_| Err(error.to_string())).collect(),
+    };
+    let mut message = error.to_string();
+    let mut streak = 0;
+    let mut outcomes = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        if streak >= SYSTEMIC_EMBEDDING_FAILURES {
+            outcomes.push(Err(format!(
+                "{message} (not retried after {streak} embedding failures in a row)"
+            )));
+            continue;
+        }
+        match write_batch(database, embedder, std::slice::from_ref(draft)) {
+            Ok(mut stored) => {
+                streak = 0;
+                outcomes.append(&mut stored);
+            }
+            Err(error) => {
+                streak += usize::from(matches!(error, SemanticError::Embedding(_)));
+                message = error.to_string();
+                outcomes.push(Err(message.clone()));
+            }
+        }
     }
+    outcomes
+}
+
+fn write_batch<M: EmbeddingModel>(
+    database: &mut Database,
+    embedder: Option<&M>,
+    drafts: &[NewMemory<'_>],
+) -> std::result::Result<Vec<std::result::Result<Memory, String>>, SemanticError> {
+    write_with_vectors(embedder, |sink| {
+        Ok(database.remember_many_with_vectors(drafts, sink))
+    })
 }
 
 #[derive(Debug, Error)]
@@ -1484,6 +1519,7 @@ mod tests {
         singles: std::cell::RefCell<Vec<String>>,
         fail: Cell<bool>,
         reject: Cell<Option<&'static str>>,
+        calls: Cell<usize>,
     }
 
     impl RecordingEmbedder {
@@ -1511,6 +1547,7 @@ mod tests {
         }
 
         fn embed_documents(&self, documents: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            self.calls.set(self.calls.get() + 1);
             let rejected = self
                 .reject
                 .get()
@@ -1678,6 +1715,25 @@ mod tests {
             (2, 0, 0),
             "the rejected memory leaves no memory, entity or edge behind"
         );
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_model_that_keeps_failing_is_not_retried_for_every_memory_of_the_batch() {
+        let root = temp_root("bulk-systemic");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        embedder.fail.set(true);
+        let global = ["global".to_owned()];
+        let drafts: Vec<_> = (0..8).map(|_| draft("anything", &global, &[])).collect();
+
+        let outcomes = remember_batch(&mut database, Some(&embedder), &drafts);
+
+        assert!(outcomes.iter().all(Result::is_err));
+        assert_eq!(embedder.calls.get(), 1 + 3, "the batch, then three retries");
+        assert!(outcomes[7].as_ref().unwrap_err().contains("not retried"));
+        assert_eq!(database.stats().unwrap().memories, 0);
         drop(database);
         fs::remove_dir_all(root).expect("test database is removed");
     }

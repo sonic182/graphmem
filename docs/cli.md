@@ -97,25 +97,30 @@ in one process. Each non-blank line is a JSON object in the shape `--json -`
 takes (blank lines are skipped, malformed ones are reported); the memory flags
 and `<content>` do not apply. Memories are validated, then written in batches of
 256: a batch embeds all its texts (memories, and the new entities and relations
-they bring) in one model call, then stores the batch in one transaction. Each
-memory still commits with its vectors or not at all, and a memory that cannot be
-stored or embedded does not stop the others.
+they bring, each distinct text once) in one model call before any transaction
+opens, then stores them in transactions of 32 so the database write lock is
+held only briefly. Each memory still commits with its vectors or not at all,
+and a memory that cannot be stored or embedded does not stop the others. If
+the model keeps failing, the rest of the batch is reported without trying each
+one.
 
 Text output is `stored N, failed M` on stdout and one `line <n>: <error>` per
 failure on stderr, where `n` is the 1-based line of the input. With
 `--format json` stdout is one JSON object per input line instead (blank lines
 have none): `{"line": n, "id": <id>}` or `{"line": n, "error": "..."}`. The exit
 code is `0` when every line was stored and `1` when any failed, so a load can be
-repeated with only the failed lines. If a batch's transaction fails (for
-example another writer held the database lock for longer than 5 seconds), every
-line of that batch is reported and none of it is stored.
+repeated with only the failed lines. If a transaction fails (for example
+another writer held the database lock for longer than 30 seconds), every line
+of it is reported and none of it is stored.
 
-Start [`gmem server`](#gmem-server) first for bulk loads, so the model stays
-loaded; `--embedding-batch-size` sets the texts per model call without one
-(a server uses its own batch size).
+One `--jsonl` process loads the model once, so a running
+[`gmem server`](#gmem-server) does not speed it up; it only helps loops that
+start one `gmem remember` per memory. `--embedding-batch-size` sets the texts
+per model call; on CPU the default of 1 is as fast as larger values, so the
+speed is the model's. Several `--jsonl` processes can load different files into
+one store at once.
 
 ```sh
-gmem server start
 gmem remember --jsonl chunks.jsonl --format json > loaded.jsonl
 ```
 
@@ -502,7 +507,7 @@ without any message.
 `remember` and `update` embed before they open their database transaction, so
 a slow or stalled server never holds the database write lock. Concurrent
 writers (such as parallel `remember` processes) queue for
-the write lock for up to 5 seconds instead of failing with `database is locked`.
+the write lock for up to 30 seconds instead of failing with `database is locked`.
 
 - **Mismatch** (another backend, model, revision or gmem version): the command
   embeds in-process and prints one warning naming both sides and suggesting

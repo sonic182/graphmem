@@ -1282,3 +1282,64 @@ fn parallel_remembers_wait_for_each_other_instead_of_failing() {
     );
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
 }
+
+#[test]
+fn remember_jsonl_keeps_line_numbers_across_batches_and_oversized_lines() {
+    let data_dir = data_dir();
+    let valid = |index: usize| json!({"content": format!("chunk {index}"), "scopes": ["global"]});
+    let empty = json!({"content": "", "scopes": ["global"]}).to_string();
+    let lines = (1..=300)
+        .map(|number| match number {
+            256 | 257 | 300 => empty.clone(),
+            _ => valid(number).to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reported = run_with_stdin(
+        &data_dir,
+        &["remember", "--jsonl", "-", "--format", "json"],
+        &lines,
+    );
+    assert_eq!(reported.status.code(), Some(1));
+    let failed = String::from_utf8(reported.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row.get("error").is_some())
+        .map(|row| row["line"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(failed, [256, 257, 300]);
+    assert_eq!(
+        stdout(run(&data_dir, &["stats"])).lines().next(),
+        Some("memories: 297")
+    );
+
+    let limit = 4 * 1024 * 1024;
+    let padded = |bytes: usize| {
+        let prefix = "{\"content\": \"";
+        let suffix = "\"}";
+        format!(
+            "{prefix}{}{suffix}",
+            "a".repeat(bytes - prefix.len() - suffix.len())
+        )
+    };
+    let file = [
+        padded(limit),
+        padded(limit + 1),
+        valid(3).to_string(),
+        String::new(),
+    ]
+    .join("\n");
+    let reported = run_with_stdin(&data_dir, &["remember", "--jsonl", "-"], &file);
+    assert_eq!(reported.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&reported.stderr);
+    assert!(stderr.contains("line 2: ") && stderr.contains("larger than"));
+    assert!(!stderr.contains("line 1: ") && !stderr.contains("line 3: "));
+    assert!(
+        String::from_utf8(reported.stdout)
+            .unwrap()
+            .contains("stored 2, failed 1")
+    );
+
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}

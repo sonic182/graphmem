@@ -416,11 +416,31 @@ fn read_json<T: for<'de> Deserialize<'de>>(source: &str) -> Result<T, Box<dyn Er
 
 fn parse_payload<T: for<'de> Deserialize<'de>>(input: &[u8]) -> Result<T, Box<dyn Error>> {
     if input.len() as u64 > MAX_JSON_BYTES {
-        return Err(invalid(format!(
-            "JSON payload is larger than {MAX_JSON_BYTES} bytes"
-        )));
+        return Err(oversized_line());
     }
     serde_json::from_slice(input).map_err(|error| invalid(format!("invalid JSON payload: {error}")))
+}
+
+fn oversized_line() -> Box<dyn Error> {
+    invalid(format!(
+        "JSON payload is larger than {MAX_JSON_BYTES} bytes"
+    ))
+}
+
+fn skip_rest_of_line(reader: &mut dyn BufRead) -> std::io::Result<()> {
+    loop {
+        let (consumed, found) = {
+            let buffer = reader.fill_buf()?;
+            match buffer.iter().position(|&byte| byte == b'\n') {
+                Some(end) => (end + 1, true),
+                None => (buffer.len(), buffer.is_empty()),
+            }
+        };
+        reader.consume(consumed);
+        if found {
+            return Ok(());
+        }
+    }
 }
 
 type JsonlLine = (usize, Result<RememberRequest, String>);
@@ -442,26 +462,22 @@ fn read_jsonl(source: &str) -> Result<Vec<JsonlLine>, Box<dyn Error>> {
         line.clear();
         reader
             .by_ref()
-            .take(MAX_JSON_BYTES + 1)
+            .take(MAX_JSON_BYTES + 2)
             .read_until(b'\n', &mut line)?;
         if line.is_empty() {
             return Ok(lines);
         }
         number += 1;
-        if line.len() as u64 > MAX_JSON_BYTES && !line.ends_with(b"\n") {
-            let mut rest = Vec::new();
-            while !rest.ends_with(b"\n") {
-                rest.clear();
-                if reader
-                    .by_ref()
-                    .take(MAX_JSON_BYTES)
-                    .read_until(b'\n', &mut rest)?
-                    == 0
-                {
-                    break;
-                }
+        let complete = line.ends_with(b"\n");
+        let content = line.len() - usize::from(complete);
+        if content as u64 > MAX_JSON_BYTES {
+            if !complete {
+                skip_rest_of_line(&mut reader)?;
             }
+            lines.push((number, Err(oversized_line().to_string())));
+            continue;
         }
+        line.truncate(content);
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -476,30 +492,47 @@ fn read_jsonl(source: &str) -> Result<Vec<JsonlLine>, Box<dyn Error>> {
 fn remember_jsonl(service: &mut MemoryService, source: &str, format: Format) -> CliResult {
     let mut numbers = Vec::new();
     let mut requests = Vec::new();
-    let mut stored = Vec::new();
+    let mut outcomes = Vec::new();
     for (number, parsed) in read_jsonl(source)? {
         match parsed {
             Ok(request) => {
                 numbers.push(number);
                 requests.push(request);
             }
-            Err(error) => stored.push((number, Err(error))),
+            Err(error) => outcomes.push((number, Err(error))),
         }
     }
-    let bulk = service.remember_many(&requests)?;
+    let bulk = match service.remember_many(&requests) {
+        Ok(bulk) => bulk,
+        Err(error) => {
+            report_jsonl(&outcomes, format)?;
+            return Err(error.into());
+        }
+    };
     print_warnings(&bulk.warnings);
-    stored.extend(
+    outcomes.extend(
         numbers
             .into_iter()
             .zip(bulk.outcomes)
             .map(|(number, outcome)| (number, outcome.map(|memory| memory.id))),
     );
-    stored.sort_by_key(|(number, _)| *number);
-    let failed = stored
+    outcomes.sort_by_key(|(number, _)| *number);
+    let failed = outcomes
         .iter()
         .filter(|(_, outcome)| outcome.is_err())
         .count();
-    for (number, outcome) in &stored {
+    report_jsonl(&outcomes, format)?;
+    if format == Format::Text {
+        say!("stored {}, failed {failed}", outcomes.len() - failed)?;
+    }
+    match failed {
+        0 => Ok(()),
+        _ => Err(format!("{failed} of {} memories were not stored", outcomes.len()).into()),
+    }
+}
+
+fn report_jsonl(outcomes: &[(usize, Result<i64, String>)], format: Format) -> CliResult {
+    for (number, outcome) in outcomes {
         match (format, outcome) {
             (Format::Json, Ok(id)) => say!("{}", json!({"line": number, "id": id}))?,
             (Format::Json, Err(error)) => say!("{}", json!({"line": number, "error": error}))?,
@@ -507,13 +540,7 @@ fn remember_jsonl(service: &mut MemoryService, source: &str, format: Format) -> 
             (Format::Text, Ok(_)) => {}
         }
     }
-    if format == Format::Text {
-        say!("stored {}, failed {failed}", stored.len() - failed)?;
-    }
-    match failed {
-        0 => Ok(()),
-        _ => Err(format!("{failed} of {} memories were not stored", stored.len()).into()),
-    }
+    Ok(())
 }
 
 fn output<T: Serialize>(

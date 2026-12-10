@@ -17,6 +17,9 @@ use crate::domain::{
 
 pub type Result<T> = std::result::Result<T, StorageError>;
 
+/// How many memories of a bulk write share one transaction.
+const MEMORIES_PER_TRANSACTION: usize = 32;
+
 const FTS_SYNTAX_CHARACTERS: [char; 10] = ['(', ')', '{', '}', ':', ',', '"', '^', '*', '+'];
 
 #[derive(Debug, Error)]
@@ -94,7 +97,7 @@ impl Database {
         // Writers hold the lock for the length of a transaction; wait instead
         // of failing immediately when another process is mid-write.
         connection.execute_batch(
-            "PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 30000;
              PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;",
         )?;
@@ -212,24 +215,44 @@ impl Database {
         Ok(stored.memory)
     }
 
-    /// Stores several memories in one transaction. Each memory commits or
-    /// fails on its own, with its vectors, so one that cannot be stored (or
-    /// embedded, through the sink) is left out and reported at its position
-    /// while the others are kept; an error from the outer call means the
-    /// transaction itself failed and nothing was stored. The sink is called
-    /// once per memory, under the write lock, like in
+    /// Stores several memories, [`MEMORIES_PER_TRANSACTION`] per transaction so
+    /// the write lock is never held for long. Each memory commits or fails on
+    /// its own, with its vectors, so one that cannot be stored (or embedded,
+    /// through the sink) is left out and reported at its position while the
+    /// others are kept. If a transaction itself fails, none of its memories is
+    /// stored and each is reported with that error. The sink is called once
+    /// per memory, under the write lock, like in
     /// [`Self::remember_with_graph_and_vectors`].
-    pub fn remember_many_with_vectors<E: From<StorageError>>(
+    pub fn remember_many_with_vectors<E: From<StorageError> + std::fmt::Display>(
         &mut self,
         memories: &[NewMemory<'_>],
         mut vectors: Option<VectorSink<'_, E>>,
-    ) -> std::result::Result<Vec<std::result::Result<Memory, E>>, E> {
-        let mut transaction = self.connection.transaction().map_err(StorageError::from)?;
+    ) -> Vec<std::result::Result<Memory, String>> {
         let mut outcomes = Vec::with_capacity(memories.len());
-        for memory in memories {
-            outcomes.push(store_isolated(&mut transaction, memory, vectors.as_mut()));
+        for chunk in memories.chunks(MEMORIES_PER_TRANSACTION) {
+            match self.store_chunk(chunk, vectors.as_mut()) {
+                Ok(stored) => outcomes.extend(
+                    stored
+                        .into_iter()
+                        .map(|outcome| outcome.map_err(|error| error.to_string())),
+                ),
+                Err(error) => outcomes.extend(chunk.iter().map(|_| Err(error.to_string()))),
+            }
         }
-        transaction.commit().map_err(StorageError::from)?;
+        outcomes
+    }
+
+    fn store_chunk<E: From<StorageError>>(
+        &mut self,
+        memories: &[NewMemory<'_>],
+        mut vectors: Option<&mut VectorSink<'_, E>>,
+    ) -> Result<Vec<std::result::Result<Memory, E>>> {
+        let mut transaction = self.connection.transaction()?;
+        let outcomes = memories
+            .iter()
+            .map(|memory| store_isolated(&mut transaction, memory, vectors.as_deref_mut()))
+            .collect();
+        transaction.commit()?;
         Ok(outcomes)
     }
 

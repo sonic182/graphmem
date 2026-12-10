@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket.
 - `gmem remember --jsonl <FILE|->` loads many memories at once, one JSON object
   per line in the `--json -` shape. Memories are embedded in batches and stored
-  in transactions of 256, each memory with its vectors or not at all; a line that
+  in transactions of 32, each memory with its vectors or not at all; a line that
   fails is reported with its number and the rest are kept (exit 1 if any failed).
   See [docs/cli.md](docs/cli.md#bulk-loading).
 
@@ -28,9 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Parallel writers no longer fail with `SQLite error: database is locked`.
-  Transactions are now opened with the write lock, so a writer waits up to the
-  5 second busy timeout; before, the first insert of a process could fail at
-  once even when the other writer held the lock for milliseconds.
+  Transactions are now opened with the write lock, so a writer waits for the
+  busy timeout, now 30 seconds instead of 5; before, the first insert of a
+  process could fail at once even when the other writer held the lock for
+  milliseconds.
 
 ## [0.19.0-beta.1] - 2026-12-10
 
