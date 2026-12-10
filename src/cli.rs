@@ -15,7 +15,7 @@ use graphmem::{
         SemanticError,
     },
     domain::AccessSource,
-    infrastructure::config::{ConfigOverrides, RetrievalOverrides},
+    infrastructure::config::{ConfigError, ConfigOverrides, RetrievalOverrides},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -340,12 +340,23 @@ pub fn exit_code(error: &(dyn Error + 'static)) -> i32 {
             ApplicationError::InvalidRequest(_)
             | ApplicationError::InvalidScope
             | ApplicationError::ReadOnlyScope { .. }
-            | ApplicationError::Config(_)
-            | ApplicationError::Storage(StorageError::Invalid { .. })
-            | ApplicationError::Semantic(SemanticError::Storage(StorageError::Invalid { .. })),
+            | ApplicationError::Config(ConfigError::Invalid(_)),
         ) => 2,
+        Some(
+            ApplicationError::Storage(StorageError::Invalid { field, message })
+            | ApplicationError::Semantic(SemanticError::Storage(StorageError::Invalid {
+                field,
+                message,
+            })),
+        ) if is_rejected_input(field, message) => 2,
         _ => 1,
     }
+}
+
+/// Storage validation of caller input, as opposed to a broken invariant such
+/// as "memory was not created".
+fn is_rejected_input(field: &str, message: &str) -> bool {
+    field != "embedding" && matches!(message, "must not be empty" | "must be finite")
 }
 
 /// A closed pipe (`gmem list | head`) is not a failure.
@@ -373,16 +384,17 @@ fn read_json<T: for<'de> Deserialize<'de>>(source: &str) -> Result<T, Box<dyn Er
     if source != "-" {
         return Err(invalid("--json only reads from stdin; pass `--json -`"));
     }
-    let mut input = String::new();
+    let mut input = Vec::new();
     std::io::stdin()
         .take(MAX_JSON_BYTES + 1)
-        .read_to_string(&mut input)?;
+        .read_to_end(&mut input)?;
     if input.len() as u64 > MAX_JSON_BYTES {
         return Err(invalid(format!(
             "JSON payload is larger than {MAX_JSON_BYTES} bytes"
         )));
     }
-    serde_json::from_str(&input).map_err(|error| invalid(format!("invalid JSON payload: {error}")))
+    serde_json::from_slice(&input)
+        .map_err(|error| invalid(format!("invalid JSON payload: {error}")))
 }
 
 fn output<T: Serialize>(
@@ -422,9 +434,10 @@ pub fn run() -> CliResult {
             damping: cli.retrieval_damping,
         },
     };
-    let open = || -> Result<MemoryService, Box<dyn Error>> {
-        Ok(MemoryService::open_default(overrides)?.with_access_source(access_source()?))
+    let open_as = |source: AccessSource| -> Result<MemoryService, Box<dyn Error>> {
+        Ok(MemoryService::open_default(overrides)?.with_access_source(source))
     };
+    let open = || open_as(AccessSource::Cli);
     match cli.command {
         Command::Remember(args) => {
             let request = match args.json {
@@ -499,7 +512,7 @@ pub fn run() -> CliResult {
             output(format, &page, |page| print_memories(&page.memories))?;
         }
         Command::Show(args) => {
-            let details = open()?.inspect(args.id, Some(&args.scopes))?;
+            let details = open_as(access_source()?)?.inspect(args.id, Some(&args.scopes))?;
             output(format, &details, print_memory_details)?;
         }
         Command::Tokens(args) => {
@@ -542,7 +555,7 @@ pub fn run() -> CliResult {
                 use_embeddings: !args.lexical,
                 ..RecallRequest::new(args.query)
             };
-            let recalled = open()?.recall(&request)?;
+            let recalled = open_as(access_source()?)?.recall(&request)?;
             print_warnings(&recalled.warnings);
             output(format, &recalled, |recalled| {
                 print_search_results(&recalled.results)

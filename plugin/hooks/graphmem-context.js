@@ -14,7 +14,7 @@ Skip both for logistical or no-code requests, and when Graphmem is unavailable. 
 
 ${CODE}
 
-Load the \`graphmem-for-dev\` skill before storing anything. Entity and relation writes and \`update\` are temporarily unavailable on this experimental branch.`;
+Load the \`graphmem-for-dev\` skill before storing anything.`;
 
 const SUBAGENT = `Graphmem (gmem) is available as a CLI for durable project memory. Run it from the shell.
 

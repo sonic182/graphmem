@@ -26,7 +26,7 @@ the JSON. Errors are a plain-text message on stderr in both formats, plus a non-
 | `0` | Success |
 | `1` | Any other failure (storage, embedding model, `git`, a `gmem code` failure such as an unknown revision or a missing file, ...) |
 | `2` | Invalid request: bad or out-of-range argument, empty content or type, a non-finite or out-of-range importance, an empty relation, malformed or oversized (over 4 MiB) `--json -` payload, invalid configuration value (such as `--retrieval-damping 2`), invalid or read-only scope, `flush` without `--yes`, unknown `GRAPHMEM_SOURCE` |
-| `3` | A memory, entity, or indexed file was not found |
+| `3` | A memory or entity was not found |
 
 `GRAPHMEM_SOURCE=agent` makes `search` and `show` log their recall events with
 source `agent` instead of `cli`, so [`gmem health`](#gmem-health) can tell
@@ -128,7 +128,8 @@ repository. Checkout roots and common Git directories resolve to the same scope.
 
 Output: one line per memory, tab-separated `id`, `memory_type`, `content`. With
 `--format json`: `{"memories": [...], "next_offset": n | null}`, each memory
-with its `scopes` and `entities`; pass `next_offset` as `--offset` for the next
+flat (the memory fields plus `scopes` and `entities`, not the nested `show`
+shape that `gmem update --json -` reads); pass `next_offset` as `--offset` for the next
 page.
 
 ## `gmem show <id>`
@@ -386,7 +387,7 @@ prefers `PATH`. `outline` and `imports` take `--offset <n>` and `--limit <n>`
 remain; `diff` takes `--limit <n>` changed files. With `--format json`,
 `outline` and `imports` print `{"path", "language", "coverage", "symbols":
 [{"depth", "name", "kind", "start", "end", "signature", ...}], "total",
-"next_offset"}`, `find` prints `{"hits": [{"path", "language", "freshness",
+"next_offset"}` (a symbol's `parent` indexes the file's full outline, so with `--depth`, `--offset`, or `--limit` it can name a symbol that is not on the page; use `depth`), `find` prints `{"hits": [{"path", "language", "freshness",
 "parent", "symbol"}], "total", "truncated"}`, `diff` prints `{"base", "head",
 "files": [{"path", "old_path", "status", "coverage", "symbols": [{"change",
 "symbol"}]}], "skipped", "total"}`, and `index` prints its counts.

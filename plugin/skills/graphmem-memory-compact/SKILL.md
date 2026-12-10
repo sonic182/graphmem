@@ -1,7 +1,7 @@
 ---
 name: graphmem-memory-compact
 description: Compacts a Graphmem (gmem) store by merging many memories on one topic into fewer dense ones, without losing facts that still hold or the graph links that make them recallable. Use only when the user asks to compact or pack memories, for example "compact memories", "pack memories" or "merge duplicate memories", or the equivalent in other languages. Do not use for routine recall or remember during a task; that belongs to graphmem-for-dev.
-compatibility: Requires the gmem binary on PATH. Entity and relation writes are temporarily unavailable on this experimental CLI-only branch, so merged memories cannot carry graph links yet.
+compatibility: Requires the gmem binary on PATH.
 ---
 
 # Compact memories

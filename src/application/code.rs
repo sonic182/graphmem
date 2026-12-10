@@ -36,8 +36,16 @@ pub struct CodeService {
     index_threads: Option<usize>,
 }
 
+fn serialize_lossy<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.to_string_lossy())
+}
+
 #[derive(Debug, Default, serde::Serialize)]
 pub struct IndexReport {
+    #[serde(serialize_with = "serialize_lossy")]
     pub root: PathBuf,
     pub indexed: usize,
     pub unchanged: usize,

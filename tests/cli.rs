@@ -994,6 +994,23 @@ fn errors_map_to_exit_codes() {
     assert_eq!(code(&["remember", "x", "--importance", "nan"]), Some(2));
     assert_eq!(code(&["update", &id, "--content", ""]), Some(2));
     assert_eq!(code(&["list", "--retrieval-damping", "2"]), Some(2));
+    let invalid_utf8 = Command::new(env!("CARGO_BIN_EXE_gmem"))
+        .args(["remember", "--json", "-"])
+        .env("GRAPHMEM_HOME", &data_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"{\"content\": \"\xff\"}")?;
+            child.wait()
+        })
+        .unwrap();
+    assert_eq!(invalid_utf8.code(), Some(2));
     assert_eq!(code(&["remember", "--json", "-", "--type", "x"]), Some(2));
     let wrong_id = run_with_stdin(
         &data_dir,
@@ -1090,6 +1107,17 @@ fn migration_three_keeps_the_recall_log_and_lets_agents_log_beside_mcp_rows() {
     };
     assert!(search("agent").status.success());
     assert_eq!(search("robot").status.code(), Some(2));
+    assert_eq!(
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .arg("stats")
+            .env("GRAPHMEM_HOME", &data_dir)
+            .env("GRAPHMEM_SOURCE", "robot")
+            .status()
+            .unwrap()
+            .code(),
+        Some(0),
+        "only commands that log a recall read GRAPHMEM_SOURCE"
+    );
     assert_eq!(
         count("SELECT MAX(id) FROM recall_events"),
         4,

@@ -33,7 +33,8 @@ pub fn run(connection: &mut Connection, database: &Path) -> Result<()> {
          );",
     )?;
     for &(version, sql) in MIGRATIONS {
-        let transaction = connection.transaction()?;
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if version <= schema_version(&transaction)? {
             continue;
         }

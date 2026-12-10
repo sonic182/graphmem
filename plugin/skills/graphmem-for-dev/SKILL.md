@@ -1,7 +1,7 @@
 ---
 name: graphmem-for-dev
 description: Recalls and stores durable project knowledge with the Graphmem (gmem) CLI - past decisions and their rationale, repository conventions, invariants and constraints, resolved failure causes. Use at the start of a coding, debugging, refactoring, review, planning or maintenance task to recover context that is not in the code, and afterwards to record what the next session would otherwise have to work out again. Also use when the user asks what was decided before, why something is the way it is, or to remember or forget a project fact, and whenever the gmem search, remember, show, list, graph or forget commands are in play.
-compatibility: Requires the gmem binary on PATH. Entity and relation writes and `update` are temporarily unavailable on this experimental CLI-only branch.
+compatibility: Requires the gmem binary on PATH.
 ---
 
 # Graphmem for software development
@@ -10,7 +10,7 @@ Use this skill when `gmem` is installed and a coding, debugging, review, plannin
 
 Graphmem has two stores: scoped narrative memory (`search`, `remember`, `show`, `list`, `forget`) and an unscoped entity graph (`graph`). `search` ranks over both: it scores memories by meaning, scores the entities and relations the query matches, and propagates rank along graph edges.
 
-Temporarily unavailable on this branch: attaching entities or relations to a memory, `relate`, and `update`. To revise a stale memory, `forget` it and `remember` the corrected full text.
+Attach entities with `remember --entity kind:name`, relations with `remember --json -`, link entities with `relate`, and revise a stale memory in place with `update <id> --content`.
 
 ## During development
 
