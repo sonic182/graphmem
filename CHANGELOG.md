@@ -51,8 +51,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The minimum supported Rust version is now 1.89 (`File::lock`, used for
   download locks).
 
+- The Claude Code, Codex, OpenCode, and pi plugins now take their session
+  guidance from one module (`plugin/guidance.js`), which the plugin skills
+  match: recall with `gmem search --format json`, store with `gmem remember
+  --entity` or `--json -`, revise with `gmem update`, and code lookups with
+  `gmem code`, with `GRAPHMEM_SOURCE=agent` on recall. The Claude Code and
+  Codex hooks inject guidance only when `gmem version` runs, and print nothing
+  otherwise.
+- `gmem code diff` is now documented in `docs/cli.md`.
+
 ### Fixed
 
+- pi and OpenCode guidance now names the resolved `gmem` executable by its
+  absolute path when it is not on `PATH` (a downloaded binary or one chosen
+  with `/graphmem-setup <path>`), instead of assuming `gmem`.
 - Several `gmem` processes opening an old store at the same time no longer
   fail with `UNIQUE constraint failed: schema_migrations.version` or
   `database is locked`; they now take turns on a lock file

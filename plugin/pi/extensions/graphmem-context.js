@@ -1,27 +1,12 @@
 import os from "node:os";
 import path from "node:path";
-import { binaryInfo, installBinary, missingBinaryMessage, resolveBinary, validateBinary } from "../../../scripts/binary.js";
-
-// Session-start guidance, the pi equivalent of the Claude Code/Codex
-// SessionStart hook. Injected once per session, before the first agent run.
-const GUIDANCE = `Graphmem (gmem) is available as a CLI for durable project memory. Run it from the shell.
-
-Recall: before investigating or changing code for a substantive task (coding, debugging, review, refactoring, planning, maintenance), run \`gmem search "<query>" --limit 5\` once, with a query naming the concrete component, symbol, error, or decision. Natural language and paraphrases work.
-
-Read the result critically: a weak or off-topic result means "nothing known" - continue from the code rather than treating it as fact.
-
-Remember: after verifying a durable decision, convention, constraint, or resolved failure cause, run \`gmem remember "<text>" --type decision\` with a self-contained statement. Shape a durable save as \`**What**\` (the fact or decision), \`**Why**\` (what motivated it), \`**Where**\` (files or components affected), and \`**Learned**\` (the gotcha, omit if none); a single fact may stay one line.
-
-Skip both for logistical or no-code requests, and when Graphmem is unavailable. Never store secrets, private data, speculation, temporary progress updates, raw debugging output, or source code that can be read from the repository.
-
-Code navigation: use \`gmem code find <name>\`, \`gmem code outline <file>\`, \`gmem code imports <file>\`, and \`gmem code diff <base> [head]\` to find a definition by name, to list a file's symbols or imports, or to list the symbols changed between Git revisions before grepping or reading whole files; they keep their own index fresh. Use \`rg\`/\`ast-grep\` for plain text, call sites, and references, which they do not index. Before the first code lookup of the session, load the \`graphmem-code-analysis\` skill for which command fits a task and how to read its results.
-
-Load the \`graphmem-for-dev\` skill before storing anything.`;
+import { binaryInfo, commandFor, installBinary, missingBinaryMessage, resolveBinary, validateBinary } from "../../../scripts/binary.js";
+import { guidance } from "../../guidance.js";
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function (pi) {
   let injected = false;
-  let ready = false;
+  let command;
   let setup;
   let controller = new AbortController();
 
@@ -60,8 +45,8 @@ export default function (pi) {
         report(ctx, `${missingBinaryMessage()}\nAfter installing, restart Pi or run /graphmem-setup.`);
         return;
       }
-      ready = true;
-      report(ctx, `Graphmem is ready: ${executable}. Agents run it as \`gmem\`, so keep it on PATH.`);
+      command = commandFor(executable);
+      report(ctx, `Graphmem is ready: ${executable}.`);
     } catch (error) {
       if (!signal.aborted) report(ctx, `Graphmem setup failed: ${error.message}\nRun /graphmem-setup to retry.`, true);
     }
@@ -86,15 +71,15 @@ export default function (pi) {
     controller = new AbortController();
     setup = undefined;
     injected = false;
-    ready = false;
+    command = undefined;
     await startSetup(ctx);
   });
   pi.on("session_shutdown", () => { controller.abort(); });
 
   pi.on("before_agent_start", () => {
-    if (injected || !ready) return;
+    if (injected || !command) return;
     injected = true;
-    return { message: { customType: "graphmem", content: GUIDANCE, display: false } };
+    return { message: { customType: "graphmem", content: guidance(command), display: false } };
   });
 }
 

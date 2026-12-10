@@ -15,7 +15,7 @@ async function fixture(run) {
   const originalAgent = process.env.PI_CODING_AGENT_DIR;
   const originalError = console.error;
   try {
-    for (const name of ["scripts/binary.js", "scripts/gmem.js", "scripts/npm-install.js", "plugin/pi/extensions/graphmem-context.js", "plugin/opencode/index.js"]) {
+    for (const name of ["scripts/binary.js", "scripts/gmem.js", "scripts/npm-install.js", "plugin/guidance.js", "plugin/pi/extensions/graphmem-context.js", "plugin/opencode/index.js"]) {
       await mkdir(path.dirname(path.join(dir, name)), { recursive: true });
       await copyFile(new URL(name, root), path.join(dir, name));
     }
@@ -87,7 +87,7 @@ test("Pi custom executable enables guidance once", { skip: process.platform === 
     assert.equal(await events.before_agent_start({}, ctx), undefined);
     await commands["graphmem-setup"].handler(executable, ctx);
     const message = (await events.before_agent_start({}, ctx)).message.content;
-    assert.match(message, /gmem search/);
+    assert.ok(message.includes(`'${executable}' search`), "guidance runs the configured executable");
     assert.doesNotMatch(message, /MCP/);
     assert.equal(await events.before_agent_start({}, ctx), undefined);
   });

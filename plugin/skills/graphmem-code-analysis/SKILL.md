@@ -1,6 +1,6 @@
 ---
 name: graphmem-code-analysis
-description: Locates definitions, declared imports, file structure, and the symbols changed between Git revisions with the Graphmem (gmem) `gmem code find`, `outline`, `imports`, and `diff` commands, instead of grepping or reading whole files. Use when finding where a function, class, module, component, SQL object, or CSS selector is defined, listing imports declared by a file, outlining a file before reading or editing it, following a stack trace to its source, reviewing a branch, PR, or commit, addressing PR review comments, refactoring, or renaming code, reading code in another Git checkout (run the command from inside it), and when a plan needs exact path:line citations. Covers when to fall back to rg or ast-grep for call sites and references, which these tools do not index.
+description: Locates definitions, declared imports, file structure, and the symbols changed between Git revisions with the Graphmem (gmem) `gmem code find`, `outline`, `imports`, and `diff` commands, instead of grepping or reading whole files. Use when finding where a function, class, module, component, SQL object, or CSS selector is defined, listing imports declared by a file, outlining a file before reading or editing it, following a stack trace to its source, reviewing a branch, PR, or commit, addressing PR review comments, refactoring, or renaming code, reading code in another Git checkout (`--root <dir>`), and when a plan needs exact path:line citations. Covers when to fall back to rg or ast-grep for call sites and references, which these tools do not index.
 compatibility: Requires the gmem binary on PATH with code tools enabled (built with the code feature, and not turned off by `[code] enabled = false` or GRAPHMEM_CODE=off)
 ---
 
@@ -18,7 +18,7 @@ show call sites, references, types, or arbitrary text.
 ## Default workflow
 
 1. You have a name → `gmem code find <name>`. You have a file → `gmem code outline <file>`.
-2. Read only the returned `start_line`..`end_line` range, not the whole file.
+2. Read only the returned `start-end` line range, not the whole file.
 3. For who calls or references it, use `rg -w <name>` or `ast-grep`. The gmem
    tools do not see usages, so never conclude "unused" from them.
 4. When `gmem code` is unavailable, or the file's language is not supported (see
@@ -34,8 +34,8 @@ show call sites, references, types, or arbitrary text.
 | Stack trace or error names a function | `gmem code find <name> --kind function` (or `method`) | read the frame's range |
 | Review a branch, PR, or commit | `gmem code diff <base> [head]` | read only the changed symbols' ranges; `rg`/`ast-grep` for callers of what changed |
 | Rename, or impact of a signature change | `gmem code find` for the definition | `rg -w`/`ast-grep` for every reference |
-| Plan that cites locations | `gmem code outline` the files involved | cite `path:start_line` from the result |
-| Code in another checkout | run the command from a directory inside it | same as above |
+| Plan that cites locations | `gmem code outline` the files involved | cite `path:start` from the result |
+| Code in another checkout | add `--root <dir>` (the checkout or any directory inside it), or run from inside it | same as above |
 
 ## Querying `gmem code find`
 
@@ -56,9 +56,22 @@ ends with an `<n> of <total> matches` line. Read
 `--kind` value for a language, or when a language's names or kinds do not look
 the way you expected.
 
+## Output and paging
+
+Output is plain text by default. Add `--format json` (a global flag) when you
+parse it: `find` prints `{"hits": [{"path", "language", "freshness", "parent",
+"symbol"}], "total", "truncated"}`; `outline` and `imports` print `{"path",
+"language", "coverage", "symbols": [{"depth", "name", "kind", "start", "end",
+"signature", ...}], "total", "next_offset"}`; `diff` prints `{"base", "head",
+"files": [{"path", "status", "coverage", "symbols": [{"change", "symbol"}]}],
+"skipped", "total"}`. Page a long `outline` or `imports` with `--limit <n>` and
+`--offset <n>`; text mode ends with `next_offset <n> of <total>` while more
+remain. `find` and `diff` take `--limit`. Failures (an unknown revision, a
+missing file) exit with 1 and a message on stderr.
+
 ## Gotchas
 
-- Results are plain text, one line per match or symbol:
+- Text results are one line per match or symbol:
   `path:start-end<TAB>kind name[<TAB>in parent][<TAB>stale|missing][<TAB>signature]`
   from `gmem code find`, and `start-end<TAB>kind name[<TAB>signature]` under a
   `path<TAB>language<TAB>coverage` line from `gmem code outline`, indented two
@@ -85,7 +98,7 @@ the way you expected.
   `@extend %placeholder`. Fall back to reading or `rg` for the gap.
 - A `stale` or `missing` column on a match means the file changed between the
   refresh and the read. Call again rather than trusting the line numbers.
-- Use `--depth` to keep the outline of a large file small.
+- Use `--depth` to keep the outline of a large file small. In JSON, use a symbol's `depth` rather than `parent` once `--depth`, `--offset` or `--limit` is set.
 - `gmem code diff` compares the merge base of `base` and `head`, as a PR does, and
   answers in plain text: one `path<TAB>status` line per file, then
   `  <+|-|~> start-end<TAB>kind name[<TAB>signature]` per symbol. It is

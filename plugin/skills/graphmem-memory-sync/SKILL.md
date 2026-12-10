@@ -14,16 +14,19 @@ command rules are in `graphmem-for-dev`; load it first and do not restate it.
 1. List the durable facts of the session, from the conversation and the diff:
    decisions with their rationale, conventions, constraints, resolved failure
    causes, and the owner's stated preferences. Drop everything else.
-2. For each fact, `gmem search` its topic first (`--limit 5`). If the search is
-   thin, `gmem list` to see what is stored.
+2. For each fact, search its topic first:
+   `GRAPHMEM_SOURCE=agent gmem search "<topic>" --limit 5 --format json`. If the
+   search is thin, `gmem list --format json` shows what is stored.
 3. Pick one action per fact:
    - A memory covers it and is still right: do nothing.
-   - A memory covers it but is stale or incomplete: `gmem update <id> --content` with the full
-     rewritten content, keeping the history that still matters.
+   - A memory covers it but is stale or incomplete: `gmem update <id> --content "<full
+     rewrite>"`, keeping the history that still matters. Its entities and
+     relations stay attached.
    - Nothing covers it: `gmem remember` it in the What/Why/Where/Learned shape
-     with a fitting `--type` (attach entities with `--entity kind:name`).
-   - A memory is wrong or fully superseded: `gmem show` it, then `gmem forget` it.
-     If it only changed, rewrite it as above.
+     with a fitting `--type`, `--entity kind:name` for what it is about, and
+     `--json -` when it carries relations (or `gmem relate` afterwards).
+   - A memory is wrong or fully superseded: `gmem show <id>` it, then
+     `gmem forget <id>`. If it only changed, `update` it as above.
 4. Keep writes in the current repo scope, or `global` for knowledge that is
    reusable across repositories.
 
