@@ -4,6 +4,7 @@ pub mod config;
 pub mod embedding;
 pub mod logging;
 mod migrations;
+pub mod model_cache;
 mod modernbert;
 #[cfg(feature = "code")]
 pub mod outline;

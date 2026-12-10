@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Model files are now downloaded by a small built-in client (`ureq` with
+  rustls on `ring`, trusting the operating system's certificate store)
+  instead of `hf-hub`, which drops about 175 crates (including `tokio`,
+  `reqwest`, `hyper`, and `aws-lc-rs`) from the build. The cache layout is
+  unchanged, so existing model caches keep working offline; download locks
+  now live in `<cache_dir>/.locks/`, as in `hf-hub`.
+- `HF_ENDPOINT` and the Hugging Face token are honored: `HF_TOKEN`, then the
+  file at `HF_TOKEN_PATH`, then `$HF_HOME/token`, unless
+  `HF_HUB_DISABLE_IMPLICIT_TOKEN` is set. The token is only sent to the
+  endpoint host, never to a redirect target on another host.
+- Downloads are checked against the advertised size, refuse redirects that
+  downgrade https to http, and refuse responses whose length cannot be
+  verified. `embedding.model` and `embedding.revision` are rejected when they
+  contain `..`, absolute paths, or characters outside letters, digits,
+  `-_.+` and `/`.
+
+- The minimum supported Rust version is now 1.89 (`File::lock`, used for
+  download locks).
+
+### Fixed
+
+- A model pinned to a full commit hash in `revision` is now recognized as
+  cached instead of logging "downloading model files" on every load.
+
 ### Removed
 
 - The MCP server (`gmem mcp`) and its `rmcp`, `schemars`, and `tokio`
