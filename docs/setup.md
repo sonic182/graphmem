@@ -57,9 +57,6 @@ memory_seed_weight = 0.5   # share of seed mass for memories vs. the graph
 entity_anchor_weight = 0.2 # pull toward entities named in the query
 damping = 0.5
 
-[runtime]
-worker_threads = 4
-
 [code]
 enabled = true         # only in builds with --features code
 max_files = 20000      # source files indexed per checkout

@@ -7,10 +7,10 @@ compatibility: Rust repository with a built `gmem` binary (`cargo build`).
 # Developing Graphmem (gmem)
 
 Graphmem is a local memory service (scoped narrative memories + an unscoped
-entity graph) exposed as a CLI (`gmem ...`). Storage is SQLite; semantic recall uses local Candle embeddings
-plus Personalized PageRank over the entity graph, with SQLite FTS5 as a
-lexical fallback/comparison mode. Background: `CLAUDE.md`, `README.md`,
-`Project_doc.md`, `docs/cli.md`.
+entity graph) exposed as a CLI (`gmem ...`). Storage is SQLite; semantic recall
+uses local Candle embeddings plus Personalized PageRank over the entity graph,
+with SQLite FTS5 as a lexical fallback/comparison mode. Background:
+`CLAUDE.md`, `README.md`, `Project_doc.md`, `docs/cli.md`.
 
 ## Architecture
 
