@@ -95,6 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `disk I/O error`. It now empties the database file in place instead of
   deleting it and its `-wal` and `-shm` files, which let a process still
   holding the old file delete the rebuilt index's WAL when it closed.
+  Recovery waits up to 30 seconds for other processes that hold the index
+  open; a process that already had the old index open gets a corruption error
+  until it reconnects, so running the command again works.
 
 ### Removed
 

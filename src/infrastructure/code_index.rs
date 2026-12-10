@@ -12,6 +12,8 @@ use crate::domain::{CodeSymbol, Coverage, SourcePoint};
 /// the index from scratch, since it can always be regenerated from source.
 const INDEX_VERSION: i64 = 17;
 
+const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 const LOCK_NOTICE: &str = "waiting for another gmem process to update the code index";
 
 const USAGE_KINDS: &str = "'import', 'component', 'slot', 'expression'";
@@ -124,7 +126,7 @@ impl CodeIndex {
                 match Self::connect(path, Some(&lock)) {
                     Err(error) if is_corrupt(&error) => {
                         reset_in_place(path)?;
-                        Self::connect(path, Some(&lock))
+                        connect_when_unheld(path, &lock)
                     }
                     result => result,
                 }
@@ -424,10 +426,31 @@ fn is_corrupt(error: &StorageError) -> bool {
 /// Empties the database file without unlinking it. SQLite finds `-wal` and
 /// `-shm` by name, so a process still holding the old inode would otherwise
 /// share the new database's WAL and delete it when it closes. SQLite discards
-/// a leftover WAL of an empty database on its own.
+/// a leftover WAL of an empty database on its own. A process that already had
+/// the old index open gets `SQLITE_CORRUPT` until it reconnects.
 fn reset_in_place(path: &Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .set_len(0)
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.set_len(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Switching the reset file to WAL needs every other connection to let go of
+/// it, so recovery waits for them for up to `RECOVERY_WAIT` before failing.
+fn connect_when_unheld(path: &Path, lock: &FileLock) -> Result<CodeIndex> {
+    let started = std::time::Instant::now();
+    loop {
+        match CodeIndex::connect(path, Some(lock)) {
+            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && started.elapsed() < RECOVERY_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
