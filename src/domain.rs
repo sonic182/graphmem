@@ -45,17 +45,18 @@ pub struct Edge {
     pub metadata: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityReference {
     pub kind: String,
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Relation {
     pub source: EntityReference,
     pub relation: String,
     pub target: EntityReference,
+    #[serde(default)]
     pub metadata: Option<String>,
 }
 
@@ -140,7 +141,9 @@ impl AccessKind {
 pub enum AccessSource {
     #[default]
     Cli,
+    /// Rows logged by the removed MCP server; still read from existing stores.
     Mcp,
+    Agent,
 }
 
 impl AccessSource {
@@ -148,6 +151,7 @@ impl AccessSource {
         match self {
             Self::Cli => "cli",
             Self::Mcp => "mcp",
+            Self::Agent => "agent",
         }
     }
 }
@@ -343,14 +347,14 @@ pub fn edge_document(edge: &Edge, source: &Entity, target: &Entity) -> String {
 
 /// One-based line and character column.
 #[cfg(feature = "code")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct SourcePoint {
     pub line: usize,
     pub column: usize,
 }
 
 #[cfg(feature = "code")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CodeSymbol {
     pub name: String,
     pub kind: String,
@@ -368,6 +372,13 @@ pub enum Coverage {
     /// Symbols were extracted, but some of the file may be missing from them.
     Partial(String),
     Skipped(String),
+}
+
+#[cfg(feature = "code")]
+impl serde::Serialize for Coverage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_text())
+    }
 }
 
 #[cfg(feature = "code")]
@@ -392,7 +403,8 @@ impl Coverage {
 }
 
 #[cfg(feature = "code")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Freshness {
     Fresh,
     Stale,
@@ -429,7 +441,8 @@ pub fn nest_symbols(symbols: &mut [CodeSymbol]) {
 }
 
 #[cfg(feature = "code")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SymbolChangeKind {
     Added,
     Removed,
@@ -437,7 +450,7 @@ pub enum SymbolChangeKind {
 }
 
 #[cfg(feature = "code")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SymbolChange {
     pub change: SymbolChangeKind,
     pub symbol: CodeSymbol,

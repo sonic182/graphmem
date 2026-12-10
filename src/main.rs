@@ -8,7 +8,7 @@ fn main() {
     if let Err(error) = cli::run() {
         tracing::error!(%error, "graphmem command failed");
         eprintln!("error: {error}");
-        std::process::exit(1);
+        std::process::exit(cli::exit_code(error.as_ref()));
     }
 }
 

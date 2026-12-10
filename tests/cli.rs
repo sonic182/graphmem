@@ -57,6 +57,29 @@ fn run_in(data_dir: &Path, directory: &Path, args: &[&str]) -> Output {
         .expect("gmem runs")
 }
 
+fn run_with_stdin(data_dir: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gmem"))
+        .args(args)
+        .env("GRAPHMEM_HOME", data_dir)
+        .env("GRAPHMEM_EMBEDDINGS", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("gmem runs");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("gmem finishes")
+}
+
+fn json_of(output: Output) -> serde_json::Value {
+    serde_json::from_str(&stdout(output)).expect("stdout is one JSON document")
+}
+
 fn stdout(output: Output) -> String {
     assert!(
         output.status.success(),
@@ -333,7 +356,6 @@ fn memory_lifecycle_works_across_cli_processes() {
     let flushed = stdout(run(&data_dir, &["flush", "--yes"]));
     assert_eq!(flushed, "flushed all memories and graph data\n");
     assert!(stdout(run(&data_dir, &["list"])).is_empty());
-    assert!(stdout(run(&data_dir, &["scopes"])).is_empty());
 
     drop(database);
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
@@ -778,4 +800,244 @@ fn bare_repositories_use_their_own_scope_instead_of_global() {
     assert!(!stdout(run_in(&home, &root, &["list"])).contains("bare repository note"));
 
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn remember_takes_entity_flags_and_a_json_payload_and_every_read_prints_json() {
+    let data_dir = data_dir();
+    let flagged = json_of(run(
+        &data_dir,
+        &[
+            "remember",
+            "Billing retries use backoff",
+            "--type",
+            "decision",
+            "--scope",
+            "global",
+            "--entity",
+            "service:billing-api",
+            "--format",
+            "json",
+        ],
+    ));
+    assert_eq!(flagged["memory"]["memory_type"], "decision");
+    assert_eq!(flagged["scopes"][0]["name"], "global");
+
+    let payload = json!({
+        "content": "Auth tokens expire after an hour",
+        "type": "constraint",
+        "importance": 0.6,
+        "scopes": ["global"],
+        "entities": [{"kind": "module", "name": "auth"}],
+        "relations": [{
+            "source": {"kind": "module", "name": "auth"},
+            "relation": "reads",
+            "target": {"kind": "database", "name": "sessions"}
+        }]
+    });
+    let id = json_of(run_with_stdin(
+        &data_dir,
+        &["remember", "--json", "-", "--format", "json"],
+        &payload.to_string(),
+    ))["memory"]["id"]
+        .as_i64()
+        .unwrap()
+        .to_string();
+
+    let shown = json_of(run(&data_dir, &["show", &id, "--format", "json"]));
+    assert_eq!(shown["memory"]["importance"], 0.6);
+    assert_eq!(shown["entities"].as_array().unwrap().len(), 2);
+    assert_eq!(shown["relations"][0]["edge"]["relation"], "reads");
+
+    let related = json_of(run(
+        &data_dir,
+        &[
+            "relate",
+            "service:billing-api",
+            "depends_on",
+            "database:sessions",
+            "--format",
+            "json",
+        ],
+    ));
+    assert_eq!(related["target"]["name"], "sessions");
+    let graph = json_of(run(
+        &data_dir,
+        &["graph", "database", "sessions", "--format", "json"],
+    ));
+    assert_eq!(graph["paths"].as_array().unwrap().len(), 2);
+
+    let listed = json_of(run(
+        &data_dir,
+        &[
+            "list", "--type", "DECISION", "--limit", "1", "--format", "json",
+        ],
+    ));
+    assert_eq!(listed["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["memories"][0]["entities"][0]["name"], "billing-api");
+    assert_eq!(listed["next_offset"], serde_json::Value::Null);
+    let first_page = json_of(run(
+        &data_dir,
+        &["list", "--limit", "1", "--format", "json"],
+    ));
+    assert_eq!(first_page["next_offset"], 1);
+
+    let found = json_of(run(
+        &data_dir,
+        &["search", "backoff", "--lexical", "--format", "json"],
+    ));
+    assert_eq!(found["results"][0]["memory"]["memory_type"], "decision");
+    assert!(found["warnings"].as_array().unwrap().is_empty());
+    let filtered = json_of(run(
+        &data_dir,
+        &[
+            "search",
+            "backoff",
+            "--type",
+            "constraint",
+            "--format",
+            "json",
+        ],
+    ));
+    assert!(filtered["results"].as_array().unwrap().is_empty());
+
+    let stats = json_of(run(&data_dir, &["stats", "--format", "json"]));
+    assert_eq!(
+        (stats["memories"].clone(), stats["edges"].clone()),
+        (2.into(), 2.into())
+    );
+    let scopes = json_of(run(&data_dir, &["scopes", "--format", "json"]));
+    assert!(
+        scopes["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|scope| scope["name"] == "global" && scope["writable"] == true)
+    );
+    assert!(stdout(run(&data_dir, &["stats"])).contains("memories: 2"));
+
+    let forgotten = json_of(run(
+        &data_dir,
+        &["forget", &id, "--scope", "global", "--format", "json"],
+    ));
+    assert_eq!(forgotten["forgot"].to_string(), id);
+
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}
+
+#[test]
+fn show_json_feeds_back_into_update_unchanged_and_flags_change_one_field() {
+    let data_dir = data_dir();
+    let id = remembered_id(run(
+        &data_dir,
+        &[
+            "remember",
+            "Keep migrations idempotent",
+            "--type",
+            "convention",
+            "--importance",
+            "0.4",
+            "--scope",
+            "global",
+        ],
+    ));
+    let before = stdout(run(&data_dir, &["show", &id, "--format", "json"]));
+    let updated = json_of(run_with_stdin(
+        &data_dir,
+        &["update", &id, "--json", "-", "--format", "json"],
+        &before,
+    ));
+    let after = json_of(run(&data_dir, &["show", &id, "--format", "json"]));
+    let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+    for field in ["content", "memory_type", "importance", "created_at"] {
+        assert_eq!(before["memory"][field], after["memory"][field], "{field}");
+    }
+    assert_eq!(updated["memory"]["content"], before["memory"]["content"]);
+
+    stdout(run(
+        &data_dir,
+        &["update", &id, "--type", "decision", "--scope", "global"],
+    ));
+    let changed = json_of(run(&data_dir, &["show", &id, "--format", "json"]));
+    assert_eq!(changed["memory"]["memory_type"], "decision");
+    assert_eq!(changed["memory"]["content"], before["memory"]["content"]);
+    assert_eq!(changed["memory"]["importance"], 0.4);
+
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}
+
+#[test]
+fn errors_map_to_exit_codes() {
+    let data_dir = data_dir();
+    let id = remembered_id(run(
+        &data_dir,
+        &["remember", "exit code probe", "--scope", "global"],
+    ));
+    let code = |args: &[&str]| run(&data_dir, args).status.code();
+
+    assert_eq!(code(&["show", &id]), Some(0));
+    assert_eq!(code(&["show", "9999"]), Some(3));
+    assert_eq!(code(&["forget", "9999"]), Some(3));
+    assert_eq!(code(&["graph", "module", "missing"]), Some(3));
+    assert_eq!(code(&["list", "--limit", "0"]), Some(2));
+    assert_eq!(code(&["search", "probe", "--limit", "101"]), Some(2));
+    assert_eq!(code(&["forget", &id, "--scope", "relative/path"]), Some(2));
+    assert_eq!(
+        code(&["graph", "module", "x", "--direction", "up"]),
+        Some(2)
+    );
+    assert_eq!(code(&["update", &id]), Some(2));
+    assert_eq!(code(&["remember", "--entity", "nokind"]), Some(2));
+    assert_eq!(code(&["flush"]), Some(1));
+    let malformed = run_with_stdin(&data_dir, &["remember", "--json", "-"], "{\"content\": 1}");
+    assert_eq!(malformed.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("invalid JSON payload"));
+
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}
+
+#[test]
+fn agent_source_is_logged_beside_legacy_mcp_rows_and_unknown_sources_are_refused() {
+    let data_dir = data_dir();
+    fs::create_dir_all(&data_dir).unwrap();
+    let legacy = rusqlite::Connection::open(data_dir.join("memory.sqlite")).unwrap();
+    legacy
+        .execute_batch(include_str!("../migrations/0001_initial.sql"))
+        .unwrap();
+    legacy
+        .execute_batch(include_str!("../migrations/0002_recall_log.sql"))
+        .unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, 0), (2, 0);
+             INSERT INTO memories (content, memory_type, importance, created_at, updated_at)
+                 VALUES ('source probe', 'observation', 0, 0, 0);
+             INSERT INTO recall_events (at, kind, source, query, scopes, requested_limit, returned)
+                 VALUES (1, 'search', 'mcp', 'probe', '[]', 10, 1);
+             INSERT INTO recall_results (event_id, memory_id, position, score) VALUES (1, 1, 0, 0.5);",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let search = |source: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(["search", "probe"])
+            .env("GRAPHMEM_HOME", &data_dir)
+            .env("GRAPHMEM_EMBEDDINGS", "off")
+            .env("GRAPHMEM_SOURCE", source)
+            .output()
+            .expect("gmem runs")
+    };
+    assert!(search("agent").status.success());
+    assert_eq!(search("robot").status.code(), Some(2));
+
+    let health = json_of(run(&data_dir, &["health", "--format", "json"]));
+    let rows = health["recalls"]["rows"].as_array().unwrap();
+    for source in ["agent", "mcp"] {
+        assert!(rows.iter().any(|row| row["source"] == source), "{source}");
+    }
+    assert_eq!(health["recalls"]["memories_returned"], 1);
+
+    fs::remove_dir_all(data_dir).expect("test data directory is removed");
 }

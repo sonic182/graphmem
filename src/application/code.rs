@@ -36,7 +36,7 @@ pub struct CodeService {
     index_threads: Option<usize>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize)]
 pub struct IndexReport {
     pub root: PathBuf,
     pub indexed: usize,
@@ -49,17 +49,38 @@ pub struct IndexReport {
     pub truncated: bool,
 }
 
+#[derive(serde::Serialize)]
 pub struct FoundSymbols {
     pub hits: Vec<SymbolHit>,
     pub total: usize,
     pub truncated: bool,
 }
 
+#[derive(serde::Serialize)]
 pub struct FileOutline {
     pub path: String,
     pub language: String,
     pub coverage: Coverage,
     pub symbols: Vec<CodeSymbol>,
+}
+
+/// One page of a file's outline or imports. `depth` is the nesting level of each
+/// symbol, since the parent indexes of a page are relative to the whole file.
+#[derive(serde::Serialize)]
+pub struct OutlinePage<'a> {
+    pub path: &'a str,
+    pub language: &'a str,
+    pub coverage: &'a Coverage,
+    pub symbols: Vec<OutlineEntry<'a>>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+pub struct OutlineEntry<'a> {
+    pub depth: usize,
+    #[serde(flatten)]
+    pub symbol: &'a CodeSymbol,
 }
 
 impl FileOutline {
@@ -83,6 +104,49 @@ impl FileOutline {
             .iter()
             .enumerate()
             .filter(move |(index, _)| max.is_none_or(|max| self.depth(*index) <= max))
+    }
+
+    pub fn page(&self, depth: Option<usize>, offset: usize, limit: usize) -> OutlinePage<'_> {
+        let total = self.within_depth(depth).count();
+        let symbols = self
+            .within_depth(depth)
+            .skip(offset)
+            .take(limit)
+            .map(|(index, symbol)| OutlineEntry {
+                depth: self.depth(index),
+                symbol,
+            })
+            .collect();
+        self.page_of(symbols, offset, limit, total)
+    }
+
+    pub fn imports_page(&self, offset: usize, limit: usize) -> OutlinePage<'_> {
+        let total = self.imports().count();
+        let symbols = self
+            .imports()
+            .skip(offset)
+            .take(limit)
+            .map(|symbol| OutlineEntry { depth: 0, symbol })
+            .collect();
+        self.page_of(symbols, offset, limit, total)
+    }
+
+    fn page_of<'a>(
+        &'a self,
+        symbols: Vec<OutlineEntry<'a>>,
+        offset: usize,
+        limit: usize,
+        total: usize,
+    ) -> OutlinePage<'a> {
+        let next_offset = offset.saturating_add(limit);
+        OutlinePage {
+            path: &self.path,
+            language: &self.language,
+            coverage: &self.coverage,
+            symbols,
+            total,
+            next_offset: (next_offset < total).then_some(next_offset),
+        }
     }
 
     pub fn to_text(&self, depth: Option<usize>, offset: usize, limit: usize) -> String {
@@ -206,6 +270,7 @@ fn display_path(path: &str) -> String {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct CodeDiff {
     pub base: String,
     pub head: String,
@@ -275,7 +340,8 @@ impl CodeDiff {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FileStatus {
     Added,
     Deleted,
@@ -294,6 +360,7 @@ impl FileStatus {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
@@ -302,6 +369,7 @@ pub struct FileDiff {
     pub symbols: Vec<SymbolChange>,
 }
 
+#[derive(serde::Serialize)]
 pub struct SymbolHit {
     pub path: String,
     pub language: String,

@@ -11,10 +11,33 @@ binary version.
 Commands that access the store open their own connection. `gmem tui` keeps its connection open until
 you quit; press `r` to reload changes made by another process.
 
+## Output and exit codes
+
+`--format text|json` (default `text`, accepted before or after the subcommand)
+selects what a command prints on stdout. With `json`, every command that prints
+results writes one JSON document on a single line: the same data the text mode
+shows, with the field names of the stored records (`memory`, `scopes`,
+`entities`, `relations`, `score`, ...). Warnings, progress, and logs always go
+to stderr in both modes; commands that carry `warnings` also include them in
+the JSON. Errors are a message on stderr and a non-zero exit code.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Any other failure (storage, embedding model, configuration, `git`, refused `flush`, ...) |
+| `2` | Invalid request: bad or out-of-range argument, malformed `--json -` payload, invalid or read-only scope, unknown `GRAPHMEM_SOURCE` |
+| `3` | A memory or entity was not found |
+
+`GRAPHMEM_SOURCE=agent` makes `search` and `show` log their recall events with
+source `agent` instead of `cli`, so [`gmem health`](#gmem-health) can tell
+agent traffic from manual use. Rows logged by the removed MCP server keep
+source `mcp`.
+
 ## Global options
 
 | Flag | Overrides | Notes |
 | --- | --- | --- |
+| `--format <text\|json>` | | Output format, see above. |
 | `--embedding-batch-size <n>` | `GRAPHMEM_EMBEDDING_BATCH_SIZE`, then `[embedding] batch_size` | Texts per embedding model call. Defaults to 1 on CPU, 16 on CUDA. Must be at least 1. |
 | `--retrieval-seed-top-k <n>` | `GRAPHMEM_RETRIEVAL_SEED_TOP_K`, then `[retrieval] seed_top_k` | Memories kept as PageRank seeds. Must be at least 1. |
 | `--retrieval-seed-temperature <f>` | `GRAPHMEM_RETRIEVAL_SEED_TEMPERATURE`, then `[retrieval] seed_temperature` | Softmax temperature over the top-k seeds; lower sharpens. Must be in `(0, 1]`. |
@@ -43,20 +66,51 @@ Store a new narrative memory.
 | `--type <memory_type>` | `observation` | Free-text category, e.g. `decision`, `convention`, `constraint`. |
 | `--importance <0.0-1.0>` | `0.0` | How costly it would be for a future task to miss this. |
 | `--scope <scope>` (repeatable) | the current repo scope, or `global` outside a repo | Only the current repository and `global` may be attached. Foreign scopes reject the entire call. |
+| `--entity <kind:name>` (repeatable) | none | Entities attached to the memory for graph-assisted recall. |
+| `--json -` | | Read the whole memory from stdin instead of flags and `<content>`. |
 
-The CLI cannot attach entities or relations to a memory, and there is no
-`relate` command yet.
+`--json -` takes `{"content", "memory_type" (or "type"), "importance",
+"scopes", "entities": [{"kind", "name"}], "relations": [{"source": {"kind",
+"name"}, "relation", "target": {"kind", "name"}, "metadata"}]}`; only `content`
+is required, and unknown fields are rejected. Relations are only available
+this way. Relation endpoints are stored as entities and linked to the memory.
 
 When embeddings are enabled, the memory's vector is computed and stored in
 the same transaction as the memory, loading the model on first use. If the
 model cannot load or embed, the command exits non-zero and nothing is stored.
 
-Prints `remembered: <id>`.
+Prints `remembered: <id>`; with `--format json`, the stored memory, its scopes,
+and any embedding warnings.
 
 ```sh
 gmem remember "Use cargo nextest for integration tests" \
-  --type convention --importance 0.7 --scope repo:/absolute/path/to/project
+  --type convention --importance 0.7 --entity tool:nextest
+echo '{"content": "Billing reads sessions", "relations": [{"source": {"kind": "service", "name": "billing"}, "relation": "reads", "target": {"kind": "database", "name": "sessions"}}]}' \
+  | gmem remember --json -
 ```
+
+## `gmem update <id>`
+
+Revise a memory in place; fields you leave out keep their stored value.
+
+| Flag | Notes |
+| --- | --- |
+| `--content <text>` | Replacement text. Changed content is re-embedded in the same transaction. |
+| `--type <memory_type>` | Replacement category. |
+| `--importance <0.0-1.0>` | Replacement importance. |
+| `--scope <scope>` (repeatable) | Scopes to find the memory in, as for `gmem forget`. Scopes cannot be changed. |
+| `--json -` | Read the fields from stdin in the shape `gmem show --format json` prints (`{"memory": {"content", "memory_type", "importance"}}`; other fields are ignored), so a shown memory can be edited and written back. Flags override it. |
+
+Exits with `2` when nothing is given to change, and `3` when the memory does not
+exist. Only a memory whose scopes are all the current repository or `global`
+can be updated. Prints `updated: <id>`.
+
+## `gmem relate <source> <relation> <target>`
+
+Store a directed relation between two entities in the unscoped graph, creating
+the entities if needed. `source` and `target` are `kind:name`; `--metadata
+<text>` attaches free text. Prints `related: kind:name -relation-> kind:name`.
+Relating the same triple again returns the existing relation.
 
 ## `gmem list`
 
@@ -65,13 +119,17 @@ List memories, newest first, no ranking.
 | Flag | Default |
 | --- | --- |
 | `--scope <scope>` (repeatable) | current repository + `global` |
+| `--type <memory_type>` | all types; matched ignoring case |
 | `--limit <n>` | `50` (1-100) |
 | `--offset <n>` | `0` |
 
 Explicit scopes select those projects plus `global`, without adding the current
 repository. Checkout roots and common Git directories resolve to the same scope.
 
-Output: one line per memory, tab-separated `id`, `memory_type`, `content`.
+Output: one line per memory, tab-separated `id`, `memory_type`, `content`. With
+`--format json`: `{"memories": [...], "next_offset": n | null}`, each memory
+with its `scopes` and `entities`; pass `next_offset` as `--offset` for the next
+page.
 
 ## `gmem show <id>`
 
@@ -80,9 +138,11 @@ entities as `kind:name`, the relations between them, content). Edges are not
 owned by a memory, so a relation between two of its entities may have been
 stored with another memory. A successful `show` updates `last_accessed_at` and
 increments `access_count`; `list` does not. Exits non-zero with `memory not found` if the
-id doesn't exist or belongs to an unselected project. Repeat `--scope <scope>`
+id doesn't exist or belongs to an unselected project (exit code `3`). Repeat `--scope <scope>`
 to read another project's memory; global memories are always included. Without
-that flag, only the current repository plus global is selected.
+that flag, only the current repository plus global is selected. With
+`--format json` it prints `{"memory", "scopes", "entities", "relations"}`; the
+`memory` object is what `gmem update --json -` reads back.
 
 ## `gmem tokens [TEXT]`
 
@@ -107,8 +167,10 @@ without it, the current repository plus `global`. `limit` is the model's
 
 Semantic recall (embeddings + graph context via Personalized PageRank). If
 embeddings are disabled, or the model fails to load, it reports the failure
-on stderr and falls back to SQLite FTS5 lexical ranking. There is no flag to
-force lexical search.
+on stderr and falls back to SQLite FTS5 lexical ranking. `--lexical` forces
+that ranking without loading the model: words, `"quoted phrases"`, and `prefix*`
+terms match if any of them does, ranked by BM25, and an uppercase `AND`, `OR`,
+`NOT`, or `NEAR` switches to exact FTS5 syntax.
 Each returned result updates `last_accessed_at` and increments `access_count`.
 Every search, including one that returns nothing, is also written to the recall
 log that [`gmem health`](#gmem-health) reads.
@@ -116,10 +178,13 @@ log that [`gmem health`](#gmem-health) reads.
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `--scope <scope>` (repeatable) | current repository + `global` | Explicit scopes replace the project selection, but still include `global`. Reads do not change the destination of later writes. |
+| `--type <memory_type>` | all types | Narrows the candidates before ranking; matched ignoring case. |
+| `--lexical` | off | Rank with SQLite FTS5 instead of embeddings. |
 | `--limit <n>` | `10` | 1-100 |
 
 Output: one line per result, tab-separated `score`, `id`, `memory_type`,
-`content`.
+`content`. With `--format json`: `{"results": [{"memory", "score"}], "warnings":
+[...]}`.
 
 ## `gmem graph <kind> <name>`
 
@@ -134,13 +199,16 @@ narrative memories).
 
 Output: first line is the entity (`kind`, `name`, `canonical_name`), then one
 line per hop per path (`depth`, `direction`, `relation`, `entity kind`,
-`entity name`), paths separated by blank lines.
+`entity name`), paths separated by blank lines. With `--format json`:
+`{"entity", "paths": [{"hops": [{"entity", "edge", "direction"}]}]}`. Exits
+with `3` if the entity does not exist.
 
 ## `gmem forget <id>`
 
-Permanently delete one memory. Prints `forgot: <id>`. Exits non-zero with
-`memory not found` if the id doesn't exist. Only memories whose scopes are all
-current-repository or `global` may be deleted. A known foreign id, including a
+Permanently delete one memory. Prints `forgot: <id>`. Exits with `3` and
+`memory not found` if the id doesn't exist. `--scope <scope>` (repeatable)
+selects the scopes to find it in, as for `gmem show`. Only memories whose
+scopes are all current-repository or `global` may be deleted. A known foreign id, including a
 memory shared with global, produces a clear read-only-scope error without changes.
 
 ## `gmem tui`
@@ -175,8 +243,15 @@ exits non-zero with `refusing to flush; rerun with --yes`. There is no undo.
 
 ## `gmem scopes`
 
-List every scope in the store: one line per scope, tab-separated `id`,
-`name`.
+List the stored scopes plus the current scope and `global`, even when empty:
+one line per scope, tab-separated `name`, `current` or `-`, and `writable` or
+`read-only`. With `--format json`: `{"current_scope", "scopes": [{"name",
+"is_current", "writable"}]}`.
+
+## `gmem stats`
+
+Totals for the store: `memories`, `scopes`, `entities`, and `edges`, one
+`name: count` line each (`--format json`: an object). Read-only.
 
 ## `gmem reembed`
 
@@ -272,7 +347,7 @@ The report has three parts:
 - **Totals**: memories that were never accessed (`access_count` is 0) and idle
   memories, overall and per `memory_type`.
 - **Recall log**: events recorded since schema version 2, grouped by `source`
-  (`cli`, or `mcp` for rows logged by older versions) and `kind` (`search` or `inspect`), with how many searches
+  (`cli`, `agent` when `GRAPHMEM_SOURCE=agent`, or `mcp` for rows logged by older versions) and `kind` (`search` or `inspect`), with how many searches
   returned nothing and how many distinct memories were returned at least once.
   Events are recorded from the upgrade on, so older recalls are not counted.
 - **Stale paths**: memories whose `**Where**` section cites a file or directory
@@ -291,7 +366,7 @@ retrieval, not usefulness.
 
 Print the resolved database path and a health status line. Currently a
 fixed `status: healthy` if the database opened at all — there is no deeper
-check yet. There is no command for store counts yet.
+check yet. `gmem stats` prints the store counts.
 
 ## `gmem code`
 
@@ -302,6 +377,18 @@ into `$GRAPHMEM_HOME/code-v{N}.sqlite` (`N` is the schema/extractor version),
 which can be deleted and rebuilt at any time. Different index versions use
 separate files. Older caches, including legacy `code.sqlite`, are left untouched;
 delete them only when no older binary uses them.
+
+`--root <DIR>` (before or after the subcommand) selects the checkout, or any
+directory inside it, instead of the current directory; `gmem code index [PATH]`
+prefers `PATH`. `outline` and `imports` take `--offset <n>` and `--limit <n>`
+(default: everything) and end with `next_offset <n> of <total>` when more
+remain; `diff` takes `--limit <n>` changed files. With `--format json`,
+`outline` and `imports` print `{"path", "language", "coverage", "symbols":
+[{"depth", "name", "kind", "start", "end", "signature", ...}], "total",
+"next_offset"}`, `find` prints `{"hits": [{"path", "language", "freshness",
+"parent", "symbol"}], "total", "truncated"}`, `diff` prints `{"base", "head",
+"files": [{"path", "old_path", "status", "coverage", "symbols": [{"change",
+"symbol"}]}], "skipped", "total"}`, and `index` prints its counts.
 
 - `gmem code index [PATH]` indexes the tracked and untracked, non-ignored
   source files of the checkout containing `PATH` (default: the current
