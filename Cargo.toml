@@ -39,7 +39,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokenizers = "0.23"
+# Must match the version candle-core pulls, so the build keeps a single copy.
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -75,3 +76,8 @@ tree-sitter-scss = { version = "1.0.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 tree-sitter-scss-windows = { package = "tree-sitter-scss", git = "https://github.com/tree-sitter-grammars/tree-sitter-scss", rev = "9ab738d22bb248771d42e8678d1a307d14990df1", optional = true }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Release builds now use fat LTO, one codegen unit, and stripped symbols, and
+  `tokenizers` is unified on 0.22 (the version candle uses) with only the
+  `onig` feature, which shrinks the binary and the dependency tree.
 - `gmem scopes` now prints `name`, `current`, and `writable` columns, and
   always lists the current scope and `global`.
 - `gmem list` and `gmem search` now reject a `--limit` outside 1 to 100, as
