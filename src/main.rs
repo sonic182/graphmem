@@ -6,6 +6,9 @@ fn main() {
         eprintln!("logging unavailable: {error}");
     }
     if let Err(error) = cli::run() {
+        if cli::is_broken_pipe(error.as_ref()) {
+            return;
+        }
         tracing::error!(%error, "graphmem command failed");
         eprintln!("error: {error}");
         std::process::exit(cli::exit_code(error.as_ref()));

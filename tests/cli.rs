@@ -988,7 +988,29 @@ fn errors_map_to_exit_codes() {
     );
     assert_eq!(code(&["update", &id]), Some(2));
     assert_eq!(code(&["remember", "--entity", "nokind"]), Some(2));
-    assert_eq!(code(&["flush"]), Some(1));
+    assert_eq!(code(&["flush"]), Some(2));
+    assert_eq!(code(&["remember", ""]), Some(2));
+    assert_eq!(code(&["remember", "x", "--type", " "]), Some(2));
+    assert_eq!(code(&["remember", "x", "--importance", "nan"]), Some(2));
+    assert_eq!(code(&["update", &id, "--content", ""]), Some(2));
+    assert_eq!(code(&["list", "--retrieval-damping", "2"]), Some(2));
+    assert_eq!(code(&["remember", "--json", "-", "--type", "x"]), Some(2));
+    let wrong_id = run_with_stdin(
+        &data_dir,
+        &["update", &id, "--json", "-"],
+        r#"{"memory": {"id": 424242, "content": "other"}}"#,
+    );
+    assert_eq!(wrong_id.status.code(), Some(2));
+    let relation_without_name = run_with_stdin(
+        &data_dir,
+        &["remember", "--json", "-"],
+        r#"{"content": "x", "relations": [{"source": {"kind": "a", "name": "b"}, "relation": "", "target": {"kind": "c", "name": "d"}}]}"#,
+    );
+    assert_eq!(relation_without_name.status.code(), Some(2));
+    let oversized = format!("{{\"content\": \"{}", "a".repeat(4 * 1024 * 1024));
+    let oversized = run_with_stdin(&data_dir, &["remember", "--json", "-"], &oversized);
+    assert_eq!(oversized.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("larger than"));
     let malformed = run_with_stdin(&data_dir, &["remember", "--json", "-"], "{\"content\": 1}");
     assert_eq!(malformed.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&malformed.stderr).contains("invalid JSON payload"));
@@ -996,11 +1018,15 @@ fn errors_map_to_exit_codes() {
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
 }
 
-#[test]
-fn agent_source_is_logged_beside_legacy_mcp_rows_and_unknown_sources_are_refused() {
-    let data_dir = data_dir();
-    fs::create_dir_all(&data_dir).unwrap();
+/// A store at schema version 2 with a recall log: events 1 and 2, event 3
+/// deleted (so the AUTOINCREMENT counter is ahead of the table), and one
+/// result whose event does not exist.
+fn legacy_store(data_dir: &Path) {
+    fs::create_dir_all(data_dir).unwrap();
     let legacy = rusqlite::Connection::open(data_dir.join("memory.sqlite")).unwrap();
+    legacy
+        .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
     legacy
         .execute_batch(include_str!("../migrations/0001_initial.sql"))
         .unwrap();
@@ -1009,16 +1035,49 @@ fn agent_source_is_logged_beside_legacy_mcp_rows_and_unknown_sources_are_refused
         .unwrap();
     legacy
         .execute_batch(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
              INSERT INTO schema_migrations VALUES (1, 0), (2, 0);
              INSERT INTO memories (content, memory_type, importance, created_at, updated_at)
-                 VALUES ('source probe', 'observation', 0, 0, 0);
-             INSERT INTO recall_events (at, kind, source, query, scopes, requested_limit, returned)
-                 VALUES (1, 'search', 'mcp', 'probe', '[]', 10, 1);
-             INSERT INTO recall_results (event_id, memory_id, position, score) VALUES (1, 1, 0, 0.5);",
+                 VALUES ('source probe', 'observation', 0, 0, 0),
+                        ('second probe', 'observation', 0, 0, 0);
+             INSERT INTO recall_events (id, at, kind, source, query, scopes, requested_limit, returned)
+                 VALUES (1, 1, 'search', 'mcp', 'probe', '[]', 10, 2),
+                        (2, 2, 'inspect', 'cli', NULL, '[]', NULL, 1),
+                        (3, 3, 'search', 'cli', 'gone', '[]', 10, 0);
+             INSERT INTO recall_results (event_id, memory_id, position, score)
+                 VALUES (1, 1, 0, 0.5), (1, 2, 1, 0.4), (2, 1, 0, NULL), (99, 1, 0, 0.1);
+             DELETE FROM recall_events WHERE id = 3;",
         )
         .unwrap();
-    drop(legacy);
+}
+
+#[test]
+fn migration_three_keeps_the_recall_log_and_lets_agents_log_beside_mcp_rows() {
+    let data_dir = data_dir();
+    legacy_store(&data_dir);
+
+    let migrated = json_of(run(&data_dir, &["migrate", "--format", "json"]));
+    assert_eq!(migrated["schema_version"], 3);
+    let database = rusqlite::Connection::open(data_dir.join("memory.sqlite")).unwrap();
+    database.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    let count = |sql: &str| -> i64 { database.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM recall_events"), 2);
+    assert_eq!(count("SELECT COUNT(*) FROM recall_results"), 3);
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+             AND name IN ('idx_recall_events_at', 'idx_recall_results_memory_id')"
+        ),
+        2
+    );
+    let violations = database
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .count();
+    assert_eq!(violations, 0);
 
     let search = |source: &str| {
         Command::new(env!("CARGO_BIN_EXE_gmem"))
@@ -1031,13 +1090,62 @@ fn agent_source_is_logged_beside_legacy_mcp_rows_and_unknown_sources_are_refused
     };
     assert!(search("agent").status.success());
     assert_eq!(search("robot").status.code(), Some(2));
+    assert_eq!(
+        count("SELECT MAX(id) FROM recall_events"),
+        4,
+        "the counter keeps the deleted event's id"
+    );
 
     let health = json_of(run(&data_dir, &["health", "--format", "json"]));
     let rows = health["recalls"]["rows"].as_array().unwrap();
-    for source in ["agent", "mcp"] {
+    for source in ["agent", "mcp", "cli"] {
         assert!(rows.iter().any(|row| row["source"] == source), "{source}");
     }
-    assert_eq!(health["recalls"]["memories_returned"], 1);
 
+    database
+        .execute("DELETE FROM recall_events WHERE id = 1", [])
+        .unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM recall_results WHERE event_id = 1"),
+        0
+    );
+    database
+        .execute("DELETE FROM memories WHERE id = 2", [])
+        .unwrap();
+    assert_eq!(
+        count("SELECT COUNT(*) FROM recall_results WHERE memory_id = 2"),
+        0
+    );
+
+    drop(database);
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
+}
+
+#[test]
+fn parallel_first_opens_of_an_old_store_all_migrate_once() {
+    for round in 0..3 {
+        let data_dir = data_dir();
+        legacy_store(&data_dir);
+        let children = (0..8)
+            .map(|_| {
+                Command::new(env!("CARGO_BIN_EXE_gmem"))
+                    .arg("stats")
+                    .env("GRAPHMEM_HOME", &data_dir)
+                    .env("GRAPHMEM_EMBEDDINGS", "off")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("gmem runs")
+            })
+            .collect::<Vec<_>>();
+        for child in children {
+            let output = child.wait_with_output().expect("gmem finishes");
+            assert!(
+                output.status.success(),
+                "round {round}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        fs::remove_dir_all(data_dir).expect("test data directory is removed");
+    }
 }

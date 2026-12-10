@@ -70,7 +70,7 @@ memories; explicitly select other projects with `--scope`.
 Writes are limited to the current repository and `global`, including updates and
 deletions. `gmem scopes` lists the scopes in the store;
 `gmem list` pages through the memories of a selection.
-`--format json` prints machine-readable output for every command, and failures
+`--format json` prints machine-readable output for every command that prints results, and failures
 use distinct exit codes (2 invalid request, 3 not found); see the CLI reference.
 Data lives in `~/.graphmem`; set `GRAPHMEM_HOME` to use another directory.
 

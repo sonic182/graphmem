@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    io::Read,
+    io::{Read, Write},
     time::{Duration, Instant},
 };
 
@@ -12,6 +12,7 @@ use graphmem::{
         DEFAULT_MEMORY_TYPE, DEFAULT_RECALL_LIMIT, GraphDetails, GraphRequest, HealthOptions,
         HealthReport, ListRequest, ListedMemory, MemoryDetails, MemoryPatch, MemoryService,
         RecallRequest, RelateRequest, RelationDetails, RememberRequest, ScopeListing,
+        SemanticError,
     },
     domain::AccessSource,
     infrastructure::config::{ConfigOverrides, RetrievalOverrides},
@@ -195,7 +196,7 @@ struct RememberArgs {
     #[arg(
         long,
         value_name = "-",
-        conflicts_with_all = ["content", "importance", "scopes", "entities"]
+        conflicts_with_all = ["content", "memory_type", "importance", "scopes", "entities"]
     )]
     json: Option<String>,
 }
@@ -317,6 +318,17 @@ struct HealthArgs {
     idle_days: u32,
 }
 
+const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+macro_rules! say {
+    ($($arg:tt)*) => { writeln!(std::io::stdout().lock(), $($arg)*) };
+}
+
+#[cfg(feature = "code")]
+macro_rules! emit {
+    ($($arg:tt)*) => { write!(std::io::stdout().lock(), $($arg)*) };
+}
+
 type CliResult = Result<(), Box<dyn Error>>;
 
 /// 0 is success, 2 a request that cannot be served as given, 3 a missing memory
@@ -328,10 +340,19 @@ pub fn exit_code(error: &(dyn Error + 'static)) -> i32 {
             ApplicationError::InvalidRequest(_)
             | ApplicationError::InvalidScope
             | ApplicationError::ReadOnlyScope { .. }
-            | ApplicationError::Storage(StorageError::Invalid { .. }),
+            | ApplicationError::Config(_)
+            | ApplicationError::Storage(StorageError::Invalid { .. })
+            | ApplicationError::Semantic(SemanticError::Storage(StorageError::Invalid { .. })),
         ) => 2,
         _ => 1,
     }
+}
+
+/// A closed pipe (`gmem list | head`) is not a failure.
+pub fn is_broken_pipe(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
 }
 
 fn invalid(message: impl Into<String>) -> Box<dyn Error> {
@@ -353,21 +374,39 @@ fn read_json<T: for<'de> Deserialize<'de>>(source: &str) -> Result<T, Box<dyn Er
         return Err(invalid("--json only reads from stdin; pass `--json -`"));
     }
     let mut input = String::new();
-    std::io::stdin().read_to_string(&mut input)?;
+    std::io::stdin()
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_string(&mut input)?;
+    if input.len() as u64 > MAX_JSON_BYTES {
+        return Err(invalid(format!(
+            "JSON payload is larger than {MAX_JSON_BYTES} bytes"
+        )));
+    }
     serde_json::from_str(&input).map_err(|error| invalid(format!("invalid JSON payload: {error}")))
 }
 
-fn output<T: Serialize>(format: Format, value: &T, text: impl FnOnce(&T)) -> CliResult {
+fn output<T: Serialize>(
+    format: Format,
+    value: &T,
+    text: impl FnOnce(&T) -> std::io::Result<()>,
+) -> CliResult {
     match format {
-        Format::Json => println!("{}", serde_json::to_string(value)?),
-        Format::Text => text(value),
+        Format::Json => say!("{}", serde_json::to_string(value)?)?,
+        Format::Text => text(value)?,
     }
     Ok(())
 }
 
 #[derive(Deserialize)]
 struct UpdateDocument {
-    memory: MemoryPatch,
+    memory: UpdateMemory,
+}
+
+#[derive(Deserialize)]
+struct UpdateMemory {
+    id: Option<i64>,
+    #[serde(flatten)]
+    patch: MemoryPatch,
 }
 
 pub fn run() -> CliResult {
@@ -402,12 +441,23 @@ pub fn run() -> CliResult {
             let write = open()?.remember(request)?;
             print_warnings(&write.warnings);
             output(format, &write, |write| {
-                println!("remembered: {}", write.memory.id);
+                say!("remembered: {}", write.memory.id)?;
+                Ok(())
             })?;
         }
         Command::Update(args) => {
             let mut patch = match args.json {
-                Some(source) => read_json::<UpdateDocument>(&source)?.memory,
+                Some(source) => {
+                    let memory = read_json::<UpdateDocument>(&source)?.memory;
+                    if memory.id.is_some_and(|id| id != args.id) {
+                        return Err(invalid(format!(
+                            "payload is for memory {}, not {}",
+                            memory.id.unwrap_or_default(),
+                            args.id
+                        )));
+                    }
+                    memory.patch
+                }
                 None => MemoryPatch::default(),
             };
             patch.content = args.content.or(patch.content);
@@ -425,7 +475,8 @@ pub fn run() -> CliResult {
             )?;
             print_warnings(&write.warnings);
             output(format, &write, |write| {
-                println!("updated: {}", write.memory.id);
+                say!("updated: {}", write.memory.id)?;
+                Ok(())
             })?;
         }
         Command::Relate(args) => {
@@ -464,14 +515,15 @@ pub fn run() -> CliResult {
                     .collect::<Vec<_>>();
                 output(format, &over, |over| {
                     for row in over {
-                        println!("{}\t{}\t{shown}", row["id"], row["tokens"]);
+                        say!("{}\t{}\t{shown}", row["id"], row["tokens"])?;
                     }
+                    Ok(())
                 })?;
             } else if let Some(id) = args.id {
                 let details = service.show(id, Some(&args.scopes))?;
                 let tokens = counter.count(&details.memory.content)?;
                 let row = json!({"id": id, "tokens": tokens, "limit": limit});
-                output(format, &row, |_| println!("{id}\t{tokens}\t{shown}"))?;
+                output(format, &row, |_| say!("{id}\t{tokens}\t{shown}"))?;
             } else {
                 let text = match args.text {
                     Some(text) => text,
@@ -479,7 +531,7 @@ pub fn run() -> CliResult {
                 };
                 let tokens = counter.count(&text)?;
                 let row = json!({"tokens": tokens, "limit": limit});
-                output(format, &row, |_| println!("{tokens}\t{shown}"))?;
+                output(format, &row, |_| say!("{tokens}\t{shown}"))?;
             }
         }
         Command::Search(args) => {
@@ -493,7 +545,7 @@ pub fn run() -> CliResult {
             let recalled = open()?.recall(&request)?;
             print_warnings(&recalled.warnings);
             output(format, &recalled, |recalled| {
-                print_search_results(&recalled.results);
+                print_search_results(&recalled.results)
             })?;
         }
         Command::Graph(args) => {
@@ -513,25 +565,28 @@ pub fn run() -> CliResult {
         Command::Forget(args) => {
             open()?.forget(args.id, Some(&args.scopes))?;
             output(format, &json!({"forgot": args.id}), |_| {
-                println!("forgot: {}", args.id);
+                say!("forgot: {}", args.id)?;
+                Ok(())
             })?;
         }
         Command::Flush(args) => {
             if !args.yes {
-                return Err(std::io::Error::other("refusing to flush; rerun with --yes").into());
+                return Err(invalid("refusing to flush; rerun with --yes"));
             }
             open()?.flush()?;
             output(format, &json!({"flushed": true}), |_| {
-                println!("flushed all memories and graph data");
+                say!("flushed all memories and graph data")?;
+                Ok(())
             })?;
         }
         Command::Stats => {
             let stats = open()?.stats()?;
             output(format, &stats, |stats| {
-                println!("memories: {}", stats.memories);
-                println!("scopes: {}", stats.scopes);
-                println!("entities: {}", stats.entities);
-                println!("edges: {}", stats.edges);
+                say!("memories: {}", stats.memories)?;
+                say!("scopes: {}", stats.scopes)?;
+                say!("entities: {}", stats.entities)?;
+                say!("edges: {}", stats.edges)?;
+                Ok(())
             })?;
         }
         Command::Scopes => {
@@ -551,10 +606,13 @@ pub fn run() -> CliResult {
                 }
             })?;
             output(format, &stats, |stats| {
-                println!(
+                say!(
                     "reembedded {} memories, {} entities, {} edges under the current embedding model",
-                    stats.memories, stats.entities, stats.edges
-                );
+                    stats.memories,
+                    stats.entities,
+                    stats.edges
+                )?;
+                Ok(())
             })?;
             if !stats.failures.is_empty() {
                 eprintln!("{} item(s) failed to reembed:", stats.failures.len());
@@ -571,8 +629,8 @@ pub fn run() -> CliResult {
                 format,
                 &json!({"database": database, "status": "healthy"}),
                 |_| {
-                    println!("database: {database}");
-                    println!("status: healthy");
+                    say!("database: {database}")?;
+                    say!("status: healthy")
                 },
             )?;
         }
@@ -585,13 +643,14 @@ pub fn run() -> CliResult {
         Command::Migrate => {
             let version = open()?.schema_version()?;
             output(format, &json!({"schema_version": version}), |_| {
-                println!("schema version: {version}");
+                say!("schema version: {version}")?;
+                Ok(())
             })?;
         }
         Command::Version => output(
             format,
             &json!({"version": env!("CARGO_PKG_VERSION")}),
-            |_| println!("gmem {}", env!("CARGO_PKG_VERSION")),
+            |_| say!("gmem {}", env!("CARGO_PKG_VERSION")),
         )?,
         Command::Tui => crate::tui::run(overrides)?,
         #[cfg(feature = "code")]
@@ -628,14 +687,15 @@ fn run_code(format: Format, args: CodeArgs) -> CliResult {
                 eprintln!("failed: {failure}");
             }
             output(format, &report, |report| {
-                println!(
+                say!(
                     "{}: {} indexed, {} unchanged, {} removed, {} skipped",
                     report.root.display(),
                     report.indexed,
                     report.unchanged,
                     report.removed,
                     report.skipped
-                );
+                )?;
+                Ok(())
             })?;
         }
         CodeCommand::Outline {
@@ -647,8 +707,8 @@ fn run_code(format: Format, args: CodeArgs) -> CliResult {
             let outline = service.outline(&directory, &file)?;
             let limit = page_limit(limit);
             match format {
-                Format::Json => output(format, &outline.page(depth, offset, limit), |_| {})?,
-                Format::Text => print!("{}", outline.to_text(depth, offset, limit)),
+                Format::Json => output(format, &outline.page(depth, offset, limit), |_| Ok(()))?,
+                Format::Text => emit!("{}", outline.to_text(depth, offset, limit))?,
             }
         }
         CodeCommand::Imports {
@@ -659,17 +719,17 @@ fn run_code(format: Format, args: CodeArgs) -> CliResult {
             let outline = service.outline(&directory, &file)?;
             let limit = page_limit(limit);
             match format {
-                Format::Json => output(format, &outline.imports_page(offset, limit), |_| {})?,
-                Format::Text => print!("{}", outline.imports_text(offset, limit)),
+                Format::Json => output(format, &outline.imports_page(offset, limit), |_| Ok(()))?,
+                Format::Text => emit!("{}", outline.imports_text(offset, limit))?,
             }
         }
         CodeCommand::Diff { base, head, limit } => {
             let diff = code::diff(&directory, &base, &head, page_limit(limit))?;
-            output(format, &diff, |diff| print!("{}", diff.to_text()))?;
+            output(format, &diff, |diff| emit!("{}", diff.to_text()))?;
         }
         CodeCommand::Find { query, kind, limit } => {
             let found = service.find_symbol(&directory, &query, kind.as_deref(), limit)?;
-            output(format, &found, |found| print!("{}", found.to_text()))?;
+            output(format, &found, |found| emit!("{}", found.to_text()))?;
         }
     }
     Ok(())
@@ -681,71 +741,80 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn print_memories(memories: &[ListedMemory]) {
+fn print_memories(memories: &[ListedMemory]) -> std::io::Result<()> {
     for listed in memories {
         let memory = &listed.memory;
-        println!("{}\t{}\t{}", memory.id, memory.memory_type, memory.content);
+        say!("{}\t{}\t{}", memory.id, memory.memory_type, memory.content)?;
     }
+    Ok(())
 }
 
-fn print_relation(relation: &RelationDetails) {
-    println!(
+fn print_relation(relation: &RelationDetails) -> std::io::Result<()> {
+    say!(
         "related: {}:{} -{}-> {}:{}",
         relation.source.kind,
         relation.source.name,
         relation.edge.relation,
         relation.target.kind,
         relation.target.name
-    );
+    )?;
+    Ok(())
 }
 
-fn print_search_results(results: &[SearchResult]) {
+fn print_search_results(results: &[SearchResult]) -> std::io::Result<()> {
     for result in results {
-        println!(
+        say!(
             "{}\t{}\t{}\t{}",
-            result.score, result.memory.id, result.memory.memory_type, result.memory.content
-        );
+            result.score,
+            result.memory.id,
+            result.memory.memory_type,
+            result.memory.content
+        )?;
     }
+    Ok(())
 }
 
-fn print_memory_details(details: &MemoryDetails) {
+fn print_memory_details(details: &MemoryDetails) -> std::io::Result<()> {
     let scopes = details
         .scopes
         .iter()
         .map(|scope| scope.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    println!("id: {}", details.memory.id);
-    println!("type: {}", details.memory.memory_type);
-    println!("importance: {}", details.memory.importance);
-    println!("created_at: {}", details.memory.created_at);
-    println!("updated_at: {}", details.memory.updated_at);
-    println!("scopes: {scopes}");
+    say!("id: {}", details.memory.id)?;
+    say!("type: {}", details.memory.memory_type)?;
+    say!("importance: {}", details.memory.importance)?;
+    say!("created_at: {}", details.memory.created_at)?;
+    say!("updated_at: {}", details.memory.updated_at)?;
+    say!("scopes: {scopes}")?;
     let entities = details
         .entities
         .iter()
         .map(|entity| format!("{}:{}", entity.kind, entity.name))
         .collect::<Vec<_>>()
         .join(", ");
-    println!("entities: {entities}");
+    say!("entities: {entities}")?;
     for relation in &details.relations {
-        println!(
+        say!(
             "relation: {}:{} -{}-> {}:{}",
             relation.source.kind,
             relation.source.name,
             relation.edge.relation,
             relation.target.kind,
             relation.target.name
-        );
+        )?;
     }
-    println!("content:\n{}", details.memory.content);
+    say!("content:\n{}", details.memory.content)?;
+    Ok(())
 }
 
-fn print_graph_details(details: &GraphDetails) {
-    println!(
+fn print_graph_details(details: &GraphDetails) -> std::io::Result<()> {
+    say!(
         "{}\t{}\t{}",
-        details.entity.kind, details.entity.name, details.entity.canonical_name
-    );
+        details.entity.kind,
+        details.entity.name,
+        details.entity.canonical_name
+    )?;
     for path in &details.paths {
         for (depth, hop) in path.hops.iter().enumerate() {
             let direction = match hop.direction {
@@ -753,17 +822,18 @@ fn print_graph_details(details: &GraphDetails) {
                 GraphDirection::Outgoing => "outgoing",
                 GraphDirection::Both => unreachable!(),
             };
-            println!(
+            say!(
                 "{}\t{}\t{}\t{}\t{}",
                 depth + 1,
                 direction,
                 hop.edge.relation,
                 hop.entity.kind,
                 hop.entity.name
-            );
+            )?;
         }
-        println!();
+        say!()?;
     }
+    Ok(())
 }
 
 fn percent(part: usize, total: usize) -> String {
@@ -773,66 +843,73 @@ fn percent(part: usize, total: usize) -> String {
     format!("{:.0}%", part as f64 * 100.0 / total as f64)
 }
 
-fn print_health(report: &HealthReport) {
+fn print_health(report: &HealthReport) -> std::io::Result<()> {
     let total = report.memories;
-    println!("memories: {total}");
-    println!(
+    say!("memories: {total}")?;
+    say!(
         "never accessed: {} ({})",
         report.never_accessed,
         percent(report.never_accessed, total)
-    );
-    println!(
+    )?;
+    say!(
         "idle for {}+ days: {} ({})",
         report.idle_days,
         report.idle,
         percent(report.idle, total)
-    );
+    )?;
 
-    println!("\n{:<16}{:>7}{:>8}{:>6}", "type", "total", "never", "idle");
+    say!("\n{:<16}{:>7}{:>8}{:>6}", "type", "total", "never", "idle")?;
     for row in &report.by_type {
-        println!(
+        say!(
             "{:<16}{:>7}{:>8}{:>6}",
-            row.memory_type, row.total, row.never_accessed, row.idle
-        );
+            row.memory_type,
+            row.total,
+            row.never_accessed,
+            row.idle
+        )?;
     }
 
-    println!();
+    say!()?;
     match report.recall_log_days {
-        None => println!("recall log: empty (events are recorded from schema version 2 on)"),
+        None => say!("recall log: empty (events are recorded from schema version 2 on)")?,
         Some(days) => {
-            println!("recall log: since {days} day(s) ago");
-            println!("{:<8}{:<9}{:>8}{:>7}", "source", "kind", "events", "empty");
+            say!("recall log: since {days} day(s) ago")?;
+            say!("{:<8}{:<9}{:>8}{:>7}", "source", "kind", "events", "empty")?;
             for row in &report.recalls.rows {
-                println!(
+                say!(
                     "{:<8}{:<9}{:>8}{:>7}",
-                    row.source, row.kind, row.events, row.empty
-                );
+                    row.source,
+                    row.kind,
+                    row.events,
+                    row.empty
+                )?;
             }
-            println!(
+            say!(
                 "memories returned at least once: {} of {total}",
                 report.recalls.memories_returned
-            );
+            )?;
         }
     }
 
-    println!(
+    say!(
         "\nstale paths: {} memories reference paths missing from their checkout ({} not checkable)",
         report.stale.len(),
         report.unchecked
-    );
+    )?;
     for memory in &report.stale {
-        println!(
+        say!(
             "  #{} {}\t{}",
             memory.id,
             memory.memory_type,
             memory.missing.join(", ")
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn print_scopes(listing: &ScopeListing) {
+fn print_scopes(listing: &ScopeListing) -> std::io::Result<()> {
     for scope in &listing.scopes {
-        println!(
+        say!(
             "{}\t{}\t{}",
             scope.name,
             if scope.is_current { "current" } else { "-" },
@@ -841,6 +918,7 @@ fn print_scopes(listing: &ScopeListing) {
             } else {
                 "read-only"
             }
-        );
+        )?;
     }
+    Ok(())
 }

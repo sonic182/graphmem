@@ -19,14 +19,14 @@ results writes one JSON document on a single line: the same data the text mode
 shows, with the field names of the stored records (`memory`, `scopes`,
 `entities`, `relations`, `score`, ...). Warnings, progress, and logs always go
 to stderr in both modes; commands that carry `warnings` also include them in
-the JSON. Errors are a message on stderr and a non-zero exit code.
+the JSON. Errors are a plain-text message on stderr in both formats, plus a non-zero exit code. A closed stdout pipe (`gmem list | head`) ends the command quietly.
 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | Any other failure (storage, embedding model, configuration, `git`, refused `flush`, ...) |
-| `2` | Invalid request: bad or out-of-range argument, malformed `--json -` payload, invalid or read-only scope, unknown `GRAPHMEM_SOURCE` |
-| `3` | A memory or entity was not found |
+| `1` | Any other failure (storage, embedding model, `git`, a `gmem code` failure such as an unknown revision or a missing file, ...) |
+| `2` | Invalid request: bad or out-of-range argument, empty content or type, a non-finite or out-of-range importance, an empty relation, malformed or oversized (over 4 MiB) `--json -` payload, invalid configuration value (such as `--retrieval-damping 2`), invalid or read-only scope, `flush` without `--yes`, unknown `GRAPHMEM_SOURCE` |
+| `3` | A memory, entity, or indexed file was not found |
 
 `GRAPHMEM_SOURCE=agent` makes `search` and `show` log their recall events with
 source `agent` instead of `cli`, so [`gmem health`](#gmem-health) can tell
@@ -101,7 +101,7 @@ Revise a memory in place; fields you leave out keep their stored value.
 | `--scope <scope>` (repeatable) | Scopes to find the memory in, as for `gmem forget`. Scopes cannot be changed. |
 | `--json -` | Read the fields from stdin in the shape `gmem show --format json` prints (`{"memory": {"content", "memory_type", "importance"}}`; other fields are ignored), so a shown memory can be edited and written back. Flags override it. |
 
-Exits with `2` when nothing is given to change, and `3` when the memory does not
+Exits with `2` when nothing is given to change or the payload's `memory.id` is a different memory, and `3` when the memory does not
 exist. Only a memory whose scopes are all the current repository or `global`
 can be updated. Prints `updated: <id>`.
 
@@ -239,7 +239,7 @@ Delete **everything** — all memories, scopes, entities, and edges in the
 active data directory, provided every memory is writable from the current
 repository. If any memory belongs to a foreign scope (including shared memories),
 the entire operation is refused without deletion. Requires `--yes`; without it,
-exits non-zero with `refusing to flush; rerun with --yes`. There is no undo.
+exits non-zero with `refusing to flush; rerun with --yes` (exit code `2`). There is no undo.
 
 ## `gmem scopes`
 
@@ -303,7 +303,8 @@ non-zero with that error instead of silently doing nothing.
 **One failing record never blocks the rest of the store**: `reembed` still
 visits every memory, entity, and edge even if some individual record fails
 to embed. Each failure is printed with the record's kind and id, and the
-command exits non-zero if any occurred, but every other record still gets
+command exits with `1` if any occurred (with `--format json` the stats object
+is still printed on stdout first), but every other record still gets
 migrated in the same pass — re-run `gmem reembed` afterward and only the
 still-failing records are retried (everything else is already current and
 skipped per the idempotency check above).

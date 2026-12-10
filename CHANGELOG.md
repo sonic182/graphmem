@@ -18,16 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--type` on `gmem list` and `gmem search`, `--lexical` on `gmem search`,
   `--scope` on `gmem forget`, and `--root`, `--offset`, and `--limit` on the
   `gmem code` commands.
-- Exit codes: 2 for an invalid request, 3 for a memory or entity that was not
-  found, 1 for any other failure.
+- Exit codes: 2 for an invalid request (including `flush` without `--yes`),
+  3 for a memory or entity that was not found, 1 for any other failure.
 - `GRAPHMEM_SOURCE=agent` logs recall events with source `agent`. Migration 3
-  rebuilds `recall_events` and `recall_results` to allow it, keeping every row.
+  rebuilds `recall_events` and `recall_results` to allow it, keeping every
+  row. The first open after upgrading rebuilds the recall log, which can take
+  a while on a large log; other `gmem` processes wait for it.
 
 ### Changed
 
 - `gmem scopes` now prints `name`, `current`, and `writable` columns, and
   always lists the current scope and `global`.
-
 - `gmem list` and `gmem search` now reject a `--limit` outside 1 to 100, as
   `gmem graph` already did. `gmem remember` now also prints embedding
   truncation warnings on stderr.
@@ -52,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Several `gmem` processes opening an old store at the same time no longer
+  fail with `UNIQUE constraint failed: schema_migrations.version` or
+  `database is locked`; they now take turns on a lock file
+  (`memory.sqlite.migrate.lock`) next to the database.
 - A model pinned to a full commit hash in `revision` is now recognized as
   cached instead of logging "downloading model files" on every load.
 

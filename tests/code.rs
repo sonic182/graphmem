@@ -1199,3 +1199,12 @@ fn code_commands_print_json_and_page_from_an_explicit_root() {
     assert_eq!(diff["files"][0]["path"], "app/extra.py");
     assert_eq!(diff["files"][0]["symbols"][0]["change"], "added");
 }
+
+#[test]
+fn code_failures_map_to_exit_codes() {
+    let sandbox = Sandbox::new("exit-codes");
+    let code = |args: &[&str]| sandbox.gmem(&sandbox.repo, args).status.code();
+    assert_eq!(code(&["code", "find", "load_config"]), Some(0));
+    assert_eq!(code(&["code", "diff", "no-such-revision"]), Some(1));
+    assert_eq!(code(&["code", "outline", "app/missing.py"]), Some(1));
+}
