@@ -126,12 +126,7 @@ impl CodeIndex {
                         for suffix in ["", "-wal", "-shm"] {
                             let mut file = path.as_os_str().to_owned();
                             file.push(suffix);
-                            match std::fs::remove_file(&file) {
-                                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                                    return Err(error.into());
-                                }
-                                _ => {}
-                            }
+                            remove_when_closed(Path::new(&file))?;
                         }
                         Self::connect(path, Some(&lock))
                     }
@@ -188,7 +183,8 @@ impl CodeIndex {
     }
 
     /// Waits for the exclusive lock that serializes index writers across
-    /// processes; readers never take it.
+    /// processes. Readers skip it, except on filesystems where WAL cannot be
+    /// enabled.
     pub fn lock(&self) -> Result<FileLock> {
         Ok(FileLock::exclusive(&self.lock_path, LOCK_NOTICE)?)
     }
@@ -427,4 +423,21 @@ fn is_corrupt(error: &StorageError) -> bool {
         StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, _))
             if matches!(error.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
     )
+}
+
+/// Deletes `path`, waiting briefly while another process still holds it open,
+/// which Windows refuses to delete.
+fn remove_when_closed(path: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if attempts >= 50 => return Err(error),
+            Err(_) => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(()) => return Ok(()),
+        }
+    }
 }

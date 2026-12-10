@@ -23,6 +23,7 @@ use crate::{
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const UNREADABLE: &str = "unreadable: ";
 const WRITE_BATCH: usize = 256;
 
 pub const DEFAULT_FIND_LIMIT: usize = 20;
@@ -675,8 +676,12 @@ fn stat(root: &Path, path: &str, known: Option<&IndexedFile>) -> Stat {
         return Stat::Skipped;
     }
     let stamp = FileStamp::of(&metadata);
-    if known.is_some_and(|file| file.stamp == stamp) {
-        return Stat::Unchanged;
+    if let Some(file) = known.filter(|file| file.stamp == stamp) {
+        let retry = matches!(&file.coverage, Coverage::Skipped(reason) if reason.starts_with(UNREADABLE))
+            && fs::File::open(root.join(path)).is_ok();
+        if !retry {
+            return Stat::Unchanged;
+        }
     }
     match root.join(path).canonicalize() {
         Ok(real) if real.starts_with(root) => Stat::Changed(stamp),
@@ -693,7 +698,7 @@ fn failed_rows(path: &str, stamp: FileStamp, error: &str) -> FileRows {
             .map_or("unknown", CodeLanguage::name)
             .to_owned(),
         stamp,
-        coverage: Coverage::Skipped(error.to_owned()),
+        coverage: Coverage::Skipped(format!("{UNREADABLE}{error}")),
         symbols: Vec::new(),
     }
 }

@@ -1319,7 +1319,7 @@ fn opening_an_index_outside_wal_mode_keeps_its_rows() {
 }
 
 #[test]
-fn concurrent_processes_rebuild_a_corrupt_index_once() {
+fn concurrent_processes_recover_from_a_corrupt_index() {
     let sandbox = Sandbox::new("corrupt");
     sandbox.run(&["code", "find", "load_config"]);
     let database = index_file(&sandbox);
@@ -1374,4 +1374,12 @@ fn an_unreadable_file_is_recorded_and_leaves_the_index_current() {
     assert_eq!(second["indexed"], 0);
     assert_eq!(second["failed"], serde_json::json!([]));
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("file is unlocked");
+    let third: serde_json::Value =
+        serde_json::from_str(&sandbox.run(&["code", "index", "--format", "json"]))
+            .expect("stdout is JSON");
+    assert_eq!(third["indexed"], 1);
+    assert_eq!(
+        sandbox.run(&["code", "find", "hidden"]),
+        "app/secret.py:1-2\tfunction hidden\tdef hidden():\n"
+    );
 }
