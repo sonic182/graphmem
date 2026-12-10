@@ -61,7 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer repeat the indexing or fail with `database is locked`; writers take
   turns on a lock file (`code-v<N>.sqlite.lock`) next to the index and
   re-check what changed once they hold it. Commands that find the index
-  current do not take the lock.
+  current do not take the lock. A process waiting more than a second says so
+  on stderr and gives up after ten minutes. Rebuilding a corrupt index also
+  takes the lock, and an index the filesystem cannot switch to WAL is no
+  longer rebuilt on every open.
 - A model pinned to a full commit hash in `revision` is now recognized as
   cached instead of logging "downloading model files" on every load.
 

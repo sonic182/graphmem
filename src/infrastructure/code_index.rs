@@ -12,6 +12,8 @@ use crate::domain::{CodeSymbol, Coverage, SourcePoint};
 /// the index from scratch, since it can always be regenerated from source.
 const INDEX_VERSION: i64 = 17;
 
+const LOCK_NOTICE: &str = "waiting for another gmem process to update the code index";
+
 const USAGE_KINDS: &str = "'import', 'component', 'slot', 'expression'";
 
 const SCHEMA: &str = "
@@ -116,66 +118,79 @@ impl CodeIndex {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match Self::connect(path) {
-            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                if matches!(
-                    error.code,
-                    ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
-                ) =>
-            {
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut file = path.as_os_str().to_owned();
-                    file.push(suffix);
-                    match std::fs::remove_file(&file) {
-                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                            return Err(error.into());
+        match Self::connect(path, None) {
+            Err(StorageError::Sqlite(_)) => {
+                let lock = FileLock::exclusive(&lock_path(path), LOCK_NOTICE)?;
+                match Self::connect(path, Some(&lock)) {
+                    Err(error) if is_corrupt(&error) => {
+                        for suffix in ["", "-wal", "-shm"] {
+                            let mut file = path.as_os_str().to_owned();
+                            file.push(suffix);
+                            match std::fs::remove_file(&file) {
+                                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                                    return Err(error.into());
+                                }
+                                _ => {}
+                            }
                         }
-                        _ => {}
+                        Self::connect(path, Some(&lock))
                     }
+                    result => result,
                 }
-                Self::connect(path)
             }
             result => result,
         }
     }
 
-    fn connect(path: &Path) -> Result<Self> {
+    /// `held` is the lock when the caller already has it, so setup does not
+    /// wait on itself.
+    fn connect(path: &Path, held: Option<&FileLock>) -> Result<Self> {
         let connection = Connection::open(path)?;
         connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
         let index = Self {
             connection,
-            lock_path: PathBuf::from(lock_path),
+            lock_path: lock_path(path),
         };
         if !index.is_ready()? {
-            let _lock = index.lock()?;
+            let _lock = match held {
+                Some(_) => None,
+                None => Some(index.lock()?),
+            };
             if !index.is_ready()? {
-                index.connection.execute_batch(&format!(
-                    "PRAGMA journal_mode = WAL;
-                     BEGIN; {SCHEMA} PRAGMA user_version = {INDEX_VERSION}; COMMIT;"
-                ))?;
+                // The mode stays unchanged where WAL is unavailable; only the
+                // schema version decides whether the index is rebuilt.
+                index
+                    .connection
+                    .execute_batch("PRAGMA journal_mode = WAL;")?;
+                if index.version()? != INDEX_VERSION {
+                    index.connection.execute_batch(&format!(
+                        "BEGIN; {SCHEMA} PRAGMA user_version = {INDEX_VERSION}; COMMIT;"
+                    ))?;
+                }
             }
         }
         Ok(index)
     }
 
-    /// Whether the database is in WAL mode with the current schema. Switching
-    /// the mode or the schema needs the lock; checking does not.
+    fn version(&self) -> Result<i64> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Whether the database is in WAL mode with the current schema. Changing
+    /// either needs the lock; checking does not.
     fn is_ready(&self) -> Result<bool> {
         let mode: String = self
             .connection
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        let version: i64 = self
-            .connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        Ok(mode.eq_ignore_ascii_case("wal") && version == INDEX_VERSION)
+        Ok(mode.eq_ignore_ascii_case("wal") && self.version()? == INDEX_VERSION)
     }
 
     /// Waits for the exclusive lock that serializes index writers across
     /// processes; readers never take it.
     pub fn lock(&self) -> Result<FileLock> {
-        Ok(FileLock::exclusive(&self.lock_path)?)
+        Ok(FileLock::exclusive(&self.lock_path, LOCK_NOTICE)?)
     }
 
     pub fn ensure_checkout(&self, root: &str) -> Result<i64> {
@@ -398,4 +413,18 @@ fn symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSymbol> {
         end: position(5, 6)?,
         signature: row.get(7)?,
     })
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn is_corrupt(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
 }

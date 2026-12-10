@@ -481,7 +481,7 @@ impl CodeService {
                         .collect::<Vec<_>>()
                 });
                 let mut rows = Vec::with_capacity(chunk.len());
-                for ((path, _), parsed) in chunk.iter().zip(parsed) {
+                for ((path, stamp), parsed) in chunk.iter().zip(parsed) {
                     match parsed {
                         Parsed::Rows(file) => {
                             if matches!(file.coverage, Coverage::Skipped(_)) {
@@ -492,7 +492,11 @@ impl CodeService {
                             rows.push(file);
                             kept.insert(path);
                         }
-                        Parsed::Failed(error) => report.failed.push(format!("{path}: {error}")),
+                        Parsed::Failed(error) => {
+                            report.failed.push(format!("{path}: {error}"));
+                            rows.push(failed_rows(path, *stamp, &error));
+                            kept.insert(path);
+                        }
                     }
                 }
                 self.index.replace_files(checkout, &rows)?;
@@ -567,7 +571,12 @@ impl CodeService {
         let checkout = self.index.ensure_checkout(&root_key(&root)?)?;
         let mut known = self.index.file(checkout, &path)?;
         let mut state = stat(&root, &path, known.as_ref());
-        let _lock = if matches!(state, Stat::Unchanged) {
+        let writes = match state {
+            Stat::Unchanged => false,
+            Stat::Changed(_) => true,
+            Stat::Skipped => known.is_some(),
+        };
+        let _lock = if !writes {
             None
         } else {
             let lock = self.index.lock()?;
@@ -579,10 +588,16 @@ impl CodeService {
             Stat::Unchanged => {}
             Stat::Changed(stamp) => match parse_file(&root, &path, stamp) {
                 Parsed::Rows(file) => self.index.replace_files(checkout, &[file])?,
-                Parsed::Failed(error) => return Err(code_error(format!("{path}: {error}"))),
+                Parsed::Failed(error) => {
+                    self.index
+                        .replace_files(checkout, &[failed_rows(&path, stamp, &error)])?;
+                    return Err(code_error(format!("{path}: {error}")));
+                }
             },
             Stat::Skipped => {
-                self.index.remove_files(checkout, &[&path])?;
+                if known.is_some() {
+                    self.index.remove_files(checkout, &[&path])?;
+                }
                 return Err(code_error(format!(
                     "{path}: not indexed (larger than {MAX_FILE_BYTES} bytes, not a regular \
                      file, or outside the checkout)"
@@ -666,6 +681,20 @@ fn stat(root: &Path, path: &str, known: Option<&IndexedFile>) -> Stat {
     match root.join(path).canonicalize() {
         Ok(real) if real.starts_with(root) => Stat::Changed(stamp),
         _ => Stat::Skipped,
+    }
+}
+
+/// A placeholder row so a file that cannot be read is not retried until it
+/// changes, which keeps the index current and lock-free for readers.
+fn failed_rows(path: &str, stamp: FileStamp, error: &str) -> FileRows {
+    FileRows {
+        path: path.to_owned(),
+        language: CodeLanguage::for_path(Path::new(path))
+            .map_or("unknown", CodeLanguage::name)
+            .to_owned(),
+        stamp,
+        coverage: Coverage::Skipped(error.to_owned()),
+        symbols: Vec::new(),
     }
 }
 

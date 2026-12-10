@@ -1270,5 +1270,108 @@ fn concurrent_refreshes_agree_and_index_each_file_once() {
             line + 1
         );
         assert!(finds.iter().all(|found| found == &expected), "{finds:?}");
+        let outlines = succeeded(run_all(&["code", "outline", "app/service.py"]));
+        assert!(
+            outlines.iter().all(|outline| outline == &outlines[0]),
+            "{outlines:?}"
+        );
+        assert!(outlines[0].contains(&format!("{line}-{}\tfunction load_config", line + 1)));
     }
+}
+
+fn index_file(sandbox: &Sandbox) -> PathBuf {
+    fs::read_dir(&sandbox.home)
+        .expect("home is readable")
+        .map(|entry| entry.expect("home entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("code-v") && name.ends_with(".sqlite"))
+        })
+        .expect("code index exists")
+}
+
+#[test]
+fn opening_an_index_outside_wal_mode_keeps_its_rows() {
+    let sandbox = Sandbox::new("journal-mode");
+    sandbox.run(&["code", "find", "load_config"]);
+    let database = index_file(&sandbox);
+    let connection = rusqlite::Connection::open(&database).expect("index opens");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("journal mode is set");
+    assert_eq!(mode, "delete");
+    connection
+        .execute("INSERT INTO checkouts (root) VALUES ('/marker')", [])
+        .expect("marker row is inserted");
+    drop(connection);
+
+    sandbox.run(&["code", "find", "load_config"]);
+    let connection = rusqlite::Connection::open(&database).expect("index reopens");
+    let markers: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM checkouts WHERE root = '/marker'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("markers are counted");
+    assert_eq!(markers, 1);
+}
+
+#[test]
+fn concurrent_processes_rebuild_a_corrupt_index_once() {
+    let sandbox = Sandbox::new("corrupt");
+    sandbox.run(&["code", "find", "load_config"]);
+    let database = index_file(&sandbox);
+    for round in 0..8 {
+        for suffix in ["-wal", "-shm"] {
+            let mut file = database.as_os_str().to_owned();
+            file.push(suffix);
+            let _ = fs::remove_file(file);
+        }
+        fs::write(&database, vec![b'x'; 4096]).expect("index is corrupted");
+        let outputs = std::thread::scope(|scope| {
+            (0..8)
+                .map(|_| {
+                    scope.spawn(|| sandbox.gmem(&sandbox.repo, &["code", "find", "load_config"]))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().expect("gmem thread finishes"))
+                .collect::<Vec<_>>()
+        });
+        for output in outputs {
+            assert!(
+                output.status.success(),
+                "round {round}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_recorded_and_leaves_the_index_current() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("unreadable");
+    let secret = sandbox.repo.join("app/secret.py");
+    fs::write(&secret, "def hidden():\n    pass\n").expect("file is written");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("file is locked");
+    if fs::read(&secret).is_ok() {
+        return;
+    }
+    let first = sandbox.run(&["code", "index", "--format", "json"]);
+    assert!(first.contains("secret.py"), "{first}");
+    let second: serde_json::Value =
+        serde_json::from_str(&sandbox.run(&["code", "index", "--format", "json"]))
+            .expect("stdout is JSON");
+    assert_eq!(second["indexed"], 0);
+    assert_eq!(second["failed"], serde_json::json!([]));
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("file is unlocked");
 }
