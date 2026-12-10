@@ -5,8 +5,8 @@
 # ///
 """Compare gmem recall quality with and without embeddings on multi-hop QA.
 
-Drives `gmem mcp` over stdio, which no longer exists: broken until it is
-ported to the CLI (kanban card 1621). Candidate paragraphs are stored as memories:
+Drives the `gmem` CLI (`--format json`, one process per call). Candidate
+paragraphs are stored as memories:
 
 Corpus (--corpus):
   shared        every paragraph of every selected question, deduplicated, in
@@ -17,19 +17,27 @@ Corpus (--corpus):
                 setting). Recall's scope filter runs before ranking, so a
                 question only ranks its own paragraphs; recall@10 is ~1 there
 
-Each (dataset, graph) pair starts from a flushed store and is ingested once by
-a server with embeddings off (fast inserts). `gmem reembed` then embeds everything (in batches when
-`--batch-size` is given or gmem runs on CUDA), and a fresh server answers
-every mode, so all modes rank the same memories. Vectors are cached in
-.data/eval/vectors.sqlite and seeded before `reembed`, so each text is
-embedded once per model (`--no-vector-cache` to embed from scratch). Each
-`--retrieval` config gets its own server over that same store.
+Each (dataset, graph) pair starts from an empty store and is ingested once
+with embeddings off (fast inserts). `gmem reembed` then embeds everything (in
+batches when `--batch-size` is given or gmem runs on CUDA), and every mode
+searches that same store, so all modes rank the same memories. Vectors are
+cached in .data/eval/vectors.sqlite and seeded before `reembed`, so each text
+is embedded once per model (`--no-vector-cache` to embed from scratch). Each
+`--retrieval` config runs its searches with its own GRAPHMEM_RETRIEVAL_*
+environment over that same store.
+
+gmem only writes to the current Git repository and `global`, so each scope is
+a throwaway `git init` directory under the home (`scopes/`); writes run with
+that directory as the working directory. The store is reset by deleting
+`memory.sqlite`, because `gmem flush` refuses a store holding other repos.
+
+Each `gmem search` is a fresh process, so embedding-mode searches load the
+model per question (the MCP server kept it resident): same ranking, slower.
 
 Modes:
-  embeddings  recall with use_embeddings=true (semantic seeds + PPR)
-  fts-raw     use_embeddings=false with the raw question. FTS5 ANDs every
-              whitespace term, so this is what an agent gets today
-  fts-or      use_embeddings=false with the question's words OR-joined, a
+  embeddings  `gmem search` (semantic seeds + PPR)
+  fts-raw     `gmem search --lexical` with the raw question
+  fts-or      `gmem search --lexical` with the question's words OR-joined, a
               fair BM25 baseline
 FTS modes ignore the graph, so they only run with `--graphs none`.
 
@@ -70,6 +78,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -77,10 +86,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / ".data" / "eval"
 MODEL_CACHE_DIR = REPO_ROOT / ".data" / "models"
-sys.path.insert(
-    0, str(REPO_ROOT / ".agents" / "skills" / "gmem-development" / "scripts")
-)
-from mcp_smoke import CLIENT_INFO, Mcp, resolve_binary
 
 DATASET_FILES = {
     "hotpotqa": "hotpotqa_distractor_validation.jsonl",
@@ -125,11 +130,39 @@ RETRIEVAL_KNOBS = (
 )
 
 
+def resolve_binary(explicit: str | None) -> Path:
+    """The gmem to drive: --bin, then a release build (a debug build embeds far too slowly), then PATH."""
+    if explicit:
+        return Path(explicit).resolve()
+    for candidate in (
+        REPO_ROOT / "target" / "release" / "gmem",
+        REPO_ROOT / "target" / "debug" / "gmem",
+    ):
+        if candidate.is_file():
+            return candidate
+    if found := shutil.which("gmem"):
+        return Path(found).resolve()
+    raise SystemExit(
+        "no gmem binary found; run `cargo build --release` or pass --bin /path/to/gmem"
+    )
+
+
 def graph_cache_path(dataset: str, model: str) -> Path:
     return GRAPH_CACHE_DIR / f"{dataset}.{model}.v{GRAPH_CACHE_VERSION}.jsonl"
 
 
 KS = (2, 5, 10)
+# Mirrors DEFAULT_MODEL in src/infrastructure/config.rs; gmem has no command that prints it.
+DEFAULT_EMBEDDING_MODEL = "sentence-transformers/msmarco-MiniLM-L6-cos-v5"
+EXIT_MEANINGS = {1: "failure", 2: "invalid request", 3: "not found"}
+GIT_REDIRECTS = {
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+}
+STORE_FILES = ("memory.sqlite", "memory.sqlite-wal", "memory.sqlite-shm")
 
 
 def log(message: str) -> None:
@@ -417,9 +450,15 @@ def harvest_vectors(store: Path) -> None:
             )
 
 
-def embedding_model(mcp: Mcp) -> str:
-    response = mcp.request("resources/read", {"uri": "gmem://embedding"})
-    return json.loads(response["result"]["contents"][0]["text"])["model"]
+def embedding_model(home: Path) -> str:
+    """The model gmem embeds with: environment, then `[embedding] model`, then the default."""
+    if model := os.environ.get("GRAPHMEM_EMBEDDING_MODEL", "").strip():
+        return model
+    try:
+        config = tomllib.loads((home / "config.toml").read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return DEFAULT_EMBEDDING_MODEL
+    return config.get("embedding", {}).get("model") or DEFAULT_EMBEDDING_MODEL
 
 
 def parse_retrieval(text: str) -> dict[str, str]:
@@ -435,16 +474,92 @@ def parse_retrieval(text: str) -> dict[str, str]:
     return overrides
 
 
-def call(mcp: Mcp, tool: str, arguments: dict) -> dict:
-    response = mcp.request("tools/call", {"name": tool, "arguments": arguments})
-    result = response.get("result") or {}
-    if "error" in response or result.get("isError"):
-        raise SystemExit(f"{tool} failed: {json.dumps(response)}")
-    return result["structuredContent"]
+def base_environment() -> dict[str, str]:
+    """The caller's environment without Git variables that would redirect scope detection."""
+    return {
+        name: value for name, value in os.environ.items() if name not in GIT_REDIRECTS
+    }
+
+
+class GmemError(RuntimeError):
+    """A gmem command exited non-zero or did not answer in time."""
+
+
+class Gmem:
+    """Runs the gmem CLI against one data directory, one process per command."""
+
+    def __init__(self, binary: Path, home: Path, timeout: float) -> None:
+        self.binary = binary
+        self.home = home
+        self.timeout = timeout
+
+    def run(
+        self,
+        *args: str,
+        cwd: Path | None = None,
+        stdin: str | None = None,
+        embeddings: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> str:
+        """Return stdout; exit codes 1, 2 and 3 (see docs/cli.md) become GmemError."""
+        environment = (
+            base_environment()
+            | {
+                "GRAPHMEM_HOME": str(self.home),
+                "GRAPHMEM_EMBEDDINGS": "on" if embeddings else "off",
+            }
+            | (env or {})
+        )
+        command = [str(self.binary), *args]
+        try:
+            done = subprocess.run(
+                command,
+                cwd=cwd or self.home,
+                env=environment,
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise GmemError(
+                f"gmem {' '.join(args)} timed out after {self.timeout:.0f}s"
+            ) from error
+        if done.returncode != 0:
+            meaning = EXIT_MEANINGS.get(done.returncode, "failure")
+            raise GmemError(
+                f"gmem {' '.join(args)} exited {done.returncode} ({meaning}): {done.stderr.strip()}"
+            )
+        return done.stdout
+
+    def json(self, *args: str, **options) -> dict:
+        return json.loads(self.run("--format", "json", *args, **options))
+
+
+def scope_dir(home: Path, scope: str) -> Path:
+    """Directory standing in for a logical `repo:/eval/...` scope."""
+    return home / "scopes" / scope.removeprefix("repo:/eval/").replace("/", "-")
+
+
+def reset_store(home: Path) -> None:
+    """Empty the store, `gmem flush` cannot clear repo scopes other than its own."""
+    for name in STORE_FILES:
+        (home / name).unlink(missing_ok=True)
+    shutil.rmtree(home / "scopes", ignore_errors=True)
+
+
+def create_scopes(home: Path, units: list) -> None:
+    for scope, _ in units:
+        directory = scope_dir(home, scope)
+        directory.mkdir(parents=True)
+        subprocess.run(
+            ["git", "init", "-q", str(directory)], env=base_environment(), check=True
+        )
 
 
 def ingest(
-    mcp: Mcp, label: str, graph: str, examples: list[dict], units: list, lookups: dict
+    gmem: Gmem, label: str, graph: str, examples: list[dict], units: list, lookups: dict
 ) -> dict[int, str]:
     """Store every paragraph of `units`; returns memory id -> paragraph key."""
     total = sum(len(paragraphs) for _, paragraphs in units)
@@ -453,16 +568,18 @@ def ingest(
     for scope, paragraphs in units:
         for key, n, index in paragraphs:
             example = examples[n]
-            arguments = {
-                "content": f"{example['titles'][index]}\n{example['texts'][index]}",
-                "scopes": [scope],
-            }
-            memory = call(
-                mcp,
+            payload = {
+                "content": f"{example['titles'][index]}\n{example['texts'][index]}"
+            } | graph_arguments(graph, example, index, key, lookups)
+            # No `scopes`: the working directory's repository is the current scope.
+            stored = gmem.json(
                 "remember",
-                arguments | graph_arguments(graph, example, index, key, lookups),
+                "--json",
+                "-",
+                cwd=scope_dir(gmem.home, scope),
+                stdin=json.dumps(payload),
             )
-            key_by_id[memory["id"]] = key
+            key_by_id[stored["memory"]["id"]] = key
             if len(key_by_id) % progress_step(total) == 0 or len(key_by_id) == total:
                 elapsed = time.monotonic() - started
                 log(
@@ -473,23 +590,32 @@ def ingest(
 
 
 def evaluate(
-    mcp: Mcp, label: str, examples: list[dict], key_by_id: dict[int, str], mode: str
+    gmem: Gmem,
+    label: str,
+    examples: list[dict],
+    key_by_id: dict[int, str],
+    mode: str,
+    overrides: dict[str, str],
 ) -> dict[str, float]:
     use_embeddings, rewrite = MODES[mode]
     totals = {f"recall@{k}": 0.0 for k in KS} | {"mrr": 0.0}
+    warnings: Counter[str] = Counter()
     started = time.monotonic()
     for n, example in enumerate(examples):
-        recalled = call(
-            mcp,
-            "recall",
-            {
-                "query": rewrite(example["question"]),
-                "scopes": [example["scope"]],
-                "limit": max(KS),
-                "use_embeddings": use_embeddings,
-            },
+        recalled = gmem.json(
+            "search",
+            "--scope",
+            f"repo:{scope_dir(gmem.home, example['scope'])}",
+            "--limit",
+            str(max(KS)),
+            *([] if use_embeddings else ["--lexical"]),
+            "--",
+            rewrite(example["question"]),
+            embeddings=use_embeddings,
+            env=overrides,
         )
-        ranking = [key_by_id[memory["id"]] for memory in recalled["memories"]]
+        warnings.update(recalled["warnings"])
+        ranking = [key_by_id[result["memory"]["id"]] for result in recalled["results"]]
         gold = example["gold_keys"]
         for k in KS:
             totals[f"recall@{k}"] += len(gold & set(ranking[:k])) / len(gold)
@@ -501,7 +627,30 @@ def evaluate(
             log(
                 f"{label}/{mode}: recalled {n + 1}/{len(examples)} in {time.monotonic() - started:.1f}s"
             )
+    for warning, count in warnings.items():
+        log(f"{label}/{mode}: warning x{count}: {warning}")
     return {name: total / len(examples) for name, total in totals.items()}
+
+
+FAKE_GMEM = """#!{python}
+import json, os, sys
+home = os.environ["GRAPHMEM_HOME"]
+args = sys.argv[1:]
+with open(home + "/calls.jsonl", "a") as log:
+    log.write(json.dumps({{"args": args, "cwd": os.getcwd(), "env": os.environ["GRAPHMEM_EMBEDDINGS"]}}) + "\\n")
+assert args[:2] == ["--format", "json"], args
+if args[2] == "remember":
+    json.loads(sys.stdin.read())
+    count = int(open(home + "/count").read()) + 1 if os.path.exists(home + "/count") else 1
+    open(home + "/count", "w").write(str(count))
+    print(json.dumps({{"memory": {{"id": count}}, "scopes": [], "warnings": []}}))
+elif args[-1] == "missing":
+    print("error: memory not found", file=sys.stderr)
+    sys.exit(3)
+else:
+    ids = [2, 1, 3] if "--lexical" in args else [3, 1, 2]
+    print(json.dumps({{"results": [{{"memory": {{"id": i}}, "score": 1.0}} for i in ids], "warnings": []}}))
+"""
 
 
 def self_check() -> None:
@@ -595,7 +744,55 @@ def self_check() -> None:
         except SystemExit:
             continue
         raise AssertionError(f"{bad!r} was accepted")
+    check_cli_round_trip(rows)
     print("self-check OK")
+
+
+def check_cli_round_trip(rows: list[dict]) -> None:
+    """Ingest and score through a stand-in binary: argv, JSON parsing, exit codes."""
+    with tempfile.TemporaryDirectory(prefix="gmem-eval-check-") as temp:
+        home = Path(temp).resolve()
+        binary = home / "fake-gmem"
+        binary.write_text(FAKE_GMEM.format(python=sys.executable))
+        binary.chmod(0o755)
+        gmem = Gmem(binary, home, timeout=30)
+        examples = [parse_row("2wikimultihopqa", row) for row in rows]
+        units, _ = build_corpus("demo", examples, "shared")
+        create_scopes(home, units)
+        key_by_id = ingest(gmem, "check", "none", examples, units, {})
+        assert sorted(key_by_id) == [1, 2, 3], key_by_id
+        scores = evaluate(gmem, "check", examples, key_by_id, "fts-or", {})
+        assert scores == {
+            "recall@2": 0.75,
+            "recall@5": 1.0,
+            "recall@10": 1.0,
+            "mrr": 0.5,
+        }, scores
+        scores = evaluate(gmem, "check", examples, key_by_id, "embeddings", {})
+        assert scores["recall@2"] == 1.0 and scores["mrr"] == 0.75, scores
+        calls = [
+            json.loads(line) for line in (home / "calls.jsonl").read_text().splitlines()
+        ]
+        scope = scope_dir(home, "repo:/eval/demo")
+        assert calls[0]["cwd"] == str(scope) and calls[0]["env"] == "off", calls[0]
+        lexical, semantic = calls[3], calls[5]
+        assert lexical["args"][2:6] == [
+            "search",
+            "--scope",
+            f"repo:{scope}",
+            "--limit",
+        ], lexical
+        assert "--lexical" in lexical["args"], lexical
+        assert lexical["args"][-2:] == ["--", "q1"] and lexical["env"] == "off", lexical
+        assert "--lexical" not in semantic["args"] and semantic["env"] == "on", semantic
+        try:
+            gmem.json("search", "--", "missing")
+        except GmemError as error:
+            assert "exited 3 (not found)" in str(error), error
+        else:
+            raise AssertionError("exit code 3 was not reported")
+        reset_store(home)
+        assert not (home / "scopes").exists()
 
 
 def main() -> None:
@@ -643,8 +840,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--home",
-        help="GRAPHMEM_HOME to use, e.g. ~/.graphmem-dev. It is FLUSHED before every dataset. "
-        "Default: a fresh temp dir",
+        help="GRAPHMEM_HOME to use, e.g. ~/.graphmem-dev. Its memory.sqlite is DELETED before "
+        "every dataset and graph run. Default: a fresh temp dir",
     )
     parser.add_argument(
         "--batch-size",
@@ -681,48 +878,20 @@ def main() -> None:
         (text or "default", parse_retrieval(text)) for text in args.retrieval or [""]
     ]
 
-    release = REPO_ROOT / "target" / "release" / "gmem"
-    # Release first: a debug build embeds far too slowly for an eval.
-    binary = resolve_binary(
-        args.bin or (release if release.is_file() else None)
-    ).resolve()
+    binary = resolve_binary(args.bin)
     home = (
         Path(args.home).expanduser()
         if args.home
         else Path(tempfile.mkdtemp(prefix="gmem-eval-"))
     )
     home.mkdir(parents=True, exist_ok=True)
+    home = home.resolve()
     # Share one model download across temp homes; an explicit override wins.
     os.environ.setdefault("GRAPHMEM_EMBEDDING_CACHE_DIR", str(MODEL_CACHE_DIR))
-    os.environ["GRAPHMEM_HOME"] = str(home)
+    gmem = Gmem(binary, home, args.timeout)
     batch_args = (
         ["--embedding-batch-size", str(args.batch_size)] if args.batch_size else []
     )
-
-    def start_server(embeddings: bool, overrides: dict[str, str] | None = None) -> Mcp:
-        # Mcp inherits os.environ; any value but "off" enables embeddings.
-        os.environ["GRAPHMEM_EMBEDDINGS"] = "on" if embeddings else "off"
-        saved = {name: os.environ.get(name) for name in overrides or {}}
-        os.environ.update(overrides or {})
-        try:
-            mcp = Mcp(binary, home, timeout=args.timeout)
-        finally:
-            for name, value in saved.items():
-                if value is None:
-                    os.environ.pop(name)
-                else:
-                    os.environ[name] = value
-        mcp.request("initialize", CLIENT_INFO)
-        return mcp
-
-    def gmem(*command: str) -> str:
-        env = {**os.environ, "GRAPHMEM_EMBEDDINGS": "on"}
-        done = subprocess.run(
-            [binary, *command], env=env, capture_output=True, text=True, check=False
-        )
-        if done.returncode != 0:
-            raise SystemExit(f"gmem {' '.join(command)} failed:\n{done.stderr}")
-        return done.stdout.strip()
 
     log(f"binary={binary} home={home} questions={args.questions}")
     log(
@@ -768,56 +937,54 @@ def main() -> None:
                     continue
                 # Empty store per run, so nothing from an earlier run
                 # (memories, graph, ids) affects the ranking.
-                log(f"{label}: flushing store")
-                gmem("flush", "--yes")
+                log(f"{label}: resetting store")
+                reset_store(home)
+                create_scopes(home, units)
                 embeddings = any(MODES[m][0] for m in modes)
                 use_cache = embeddings and not args.no_vector_cache
-                mcp = start_server(embeddings=False)
-                try:
-                    key_by_id = ingest(mcp, label, graph, examples, units, lookups)
-                    model = embedding_model(mcp) if use_cache else ""
-                finally:
-                    mcp.close()
+                key_by_id = ingest(gmem, label, graph, examples, units, lookups)
                 if embeddings:
                     store = home / "memory.sqlite"
                     if use_cache:
+                        model = embedding_model(home)
                         seeded = seed_vectors(store, model)
                         log(f"{label}: seeded {seeded} cached {model} vectors")
                     log(
                         f"{label}: reembedding (batch size {args.batch_size or 'default'})"
                     )
                     started = time.monotonic()
-                    summary = gmem(*batch_args, "reembed")
+                    summary = gmem.run(*batch_args, "reembed", embeddings=True).strip()
                     log(f"{label}: {summary} in {time.monotonic() - started:.1f}s")
                     if use_cache:
                         harvest_vectors(store)
                 for number, (config, overrides) in enumerate(configs):
                     config_modes = [m for m in modes if MODES[m][0] or number == 0]
-                    if not config_modes:
-                        continue
-                    mcp = start_server(embeddings=embeddings, overrides=overrides)
-                    try:
-                        for mode in config_modes:
-                            scores = evaluate(
-                                mcp, f"{label}/{config}", examples, key_by_id, mode
+                    for mode in config_modes:
+                        scores = evaluate(
+                            gmem,
+                            f"{label}/{config}",
+                            examples,
+                            key_by_id,
+                            mode,
+                            overrides,
+                        )
+                        rows.append(
+                            (
+                                dataset,
+                                args.corpus,
+                                graph,
+                                mode,
+                                len(examples),
+                                scores,
+                                config,
                             )
-                            rows.append(
-                                (
-                                    dataset,
-                                    args.corpus,
-                                    graph,
-                                    mode,
-                                    len(examples),
-                                    scores,
-                                    config,
-                                )
-                            )
-                            log(
-                                f"{label}/{config}/{mode}: "
-                                + " ".join(f"{k}={v:.3f}" for k, v in scores.items())
-                            )
-                    finally:
-                        mcp.close()
+                        )
+                        log(
+                            f"{label}/{config}/{mode}: "
+                            + " ".join(f"{k}={v:.3f}" for k, v in scores.items())
+                        )
+    except GmemError as error:
+        raise SystemExit(str(error)) from error
     finally:
         if not args.home:
             shutil.rmtree(home, ignore_errors=True)

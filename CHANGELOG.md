@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Codex hooks inject guidance only when `gmem version` runs; otherwise session
   start prints a one-line `gmem not found` note and nothing is injected.
 
+- The retrieval evaluation (`scripts/eval_retrieval.py`, `scripts/sweep_retrieval.sh`)
+  and the code-tool agent benchmark (`eval/`) now drive the `gmem` CLI instead
+  of the removed `gmem mcp`. The lexical retrieval numbers reproduce exactly;
+  embedding-mode searches start a process per question, so they run slower.
+
 ### Fixed
 
 - `gmem code diff` and `gmem code outline --depth` are now documented in

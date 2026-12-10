@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Minimal Strands agent benchmark for the gmem code tools.
 
-Broken: it launches the removed `gmem mcp`; to be ported to the CLI (card 1621).
-
 Runs the tasks in ``tasks.json`` against three comparable Strands
 agents and records real token usage, tool calls, source lines read and wall
 time for each run:
 
   control      shell + read_file
-  gmem         shell + read_file + the gmem MCP code tools
+  gmem         shell + read_file + the gmem code tools (`gmem code ...` CLI)
   gmem-guided  as gmem, plus the shipped plugin guidance and a skill loader
 
 The control keeps rg, sed, git and every other shell workflow: gmem is purely
@@ -45,20 +43,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from mcp import StdioServerParameters, stdio_client
 from strands import Agent
 from strands.models.litellm import LiteLLMModel
-from strands.tools.mcp import MCPClient
 
 from budget import EvaluationLimitError, MatrixBudget, RunBudget
 from pricing import load_pricing, mean_cost
 from retry import LiteLLMRetryStrategy
 from score import load_gold, score_task
-from tools import RunMetrics, ToolOutputHook, make_skill_tool, make_tools
+from tools import RunMetrics, ToolOutputHook, make_gmem_tools, make_skill_tool, make_tools
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_MODEL = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"
-CODE_TOOLS = ["find_symbol", "code_outline", "code_imports", "code_diff"]
 VARIANTS = ["control", "gmem", "gmem-guided"]
 
 
@@ -104,46 +99,24 @@ def load_tasks(path: Path, only: set[str] | None) -> list[dict]:
     return tasks
 
 
-def mcp_env(gmem_home: Path, max_files: int) -> dict[str, str]:
-    return dict(os.environ) | {
-        "GRAPHMEM_HOME": str(gmem_home),
-        "GRAPHMEM_CODE_MAX_FILES": str(max_files),
-    }
-
-
-def build_agent(args, repo: Path, variant: str, metrics: RunMetrics, budget: RunBudget):
+def build_agent(args, repo: Path, variant: str, metrics: RunMetrics, budget: RunBudget) -> Agent:
     model = LiteLLMModel(
         model_id=args.model,
         params={"temperature": args.temperature, "max_tokens": args.max_tokens},
     )
     agent_tools = make_tools(repo, metrics)
-    client = None
-    try:
-        if variant in ("gmem", "gmem-guided"):
-            params = StdioServerParameters(
-                command=str(args.gmem),
-                args=["mcp"],
-                env=mcp_env(args.gmem_home, args.gmem_max_files),
-                cwd=str(repo),
-            )
-            client = MCPClient(lambda: stdio_client(params), tool_filters={"allowed": CODE_TOOLS})
-            client.start()
-            agent_tools = agent_tools + client.list_tools_sync()
-        if variant == "gmem-guided":
-            agent_tools = [*agent_tools, make_skill_tool(args.skills_dir, metrics)]
-        agent = Agent(
-            model=model,
-            system_prompt=args.system_prompt,
-            tools=agent_tools,
-            hooks=[ToolOutputHook(metrics), budget],
-            retry_strategy=LiteLLMRetryStrategy(max_attempts=6, initial_delay=4, max_delay=240),
-            callback_handler=None,
-        )
-        return agent, client
-    except Exception:
-        if client is not None:
-            client.stop(None, None, None)
-        raise
+    if variant in ("gmem", "gmem-guided"):
+        agent_tools += make_gmem_tools(args.gmem, repo, args.gmem_home, args.gmem_max_files)
+    if variant == "gmem-guided":
+        agent_tools.append(make_skill_tool(args.skills_dir, metrics))
+    return Agent(
+        model=model,
+        system_prompt=args.system_prompt,
+        tools=agent_tools,
+        hooks=[ToolOutputHook(metrics), budget],
+        retry_strategy=LiteLLMRetryStrategy(max_attempts=6, initial_delay=4, max_delay=240),
+        callback_handler=None,
+    )
 
 
 def extract_answer(messages: list[dict]) -> str:
@@ -160,11 +133,10 @@ def run_once(args, task: dict, variant: str, run: int, gold: dict) -> Record:
     metrics = RunMetrics()
     started = time.monotonic()
     agent = None
-    client = None
     error = None
     budget = RunBudget(args.matrix_budget, args.run_token_limits[task["id"]], args.max_tokens)
     try:
-        agent, client = build_agent(args, args.repo, variant, metrics, budget)
+        agent = build_agent(args, args.repo, variant, metrics, budget)
         prompt = task["prompt"]
         if variant == "gmem-guided":
             prompt = f"{args.guidance_text}\n\n---\n\n{prompt}"
@@ -175,8 +147,6 @@ def run_once(args, task: dict, variant: str, run: int, gold: dict) -> Record:
         error = f"{type(exception).__name__}: {exception}"
     finally:
         budget.close()
-        if client is not None:
-            client.stop(None, None, None)
     wall_ms = int((time.monotonic() - started) * 1000)
 
     messages = agent.messages if agent is not None else []
