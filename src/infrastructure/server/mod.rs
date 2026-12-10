@@ -120,3 +120,40 @@ pub fn connect(
 ) -> Result<Client<transport::Stream>, ServerError> {
     Ok(Client::new(transport::connect(paths, timeout)?))
 }
+
+/// Why a running server cannot serve this configuration, or `None` when it can:
+/// the same protocol, gmem version, backend, model and revision.
+#[cfg(unix)]
+pub(crate) fn mismatch(
+    hello: &Hello,
+    ours: &crate::infrastructure::config::EmbeddingConfig,
+) -> Option<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    Some(if hello.protocol != PROTOCOL_VERSION {
+        format!(
+            "it speaks protocol {} and this gmem speaks {PROTOCOL_VERSION}",
+            hello.protocol
+        )
+    } else if hello.version != version {
+        format!("it is gmem {} and this is {version}", hello.version)
+    } else if hello.backend != ours.backend {
+        if hello.backend.is_empty() {
+            format!(
+                "it reports an unknown backend and this command uses {}",
+                ours.backend
+            )
+        } else {
+            format!(
+                "it uses the {} backend and this command uses {}",
+                hello.backend, ours.backend
+            )
+        }
+    } else if (&hello.model, &hello.revision) != (&ours.model, &ours.revision) {
+        format!(
+            "it serves {}@{} and this command is configured for {}@{}",
+            hello.model, hello.revision, ours.model, ours.revision
+        )
+    } else {
+        return None;
+    })
+}

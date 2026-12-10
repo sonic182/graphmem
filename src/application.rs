@@ -1332,7 +1332,7 @@ mod tests {
 
     use super::{
         MemoryService, RecallRequest, SemanticError, ensure_embedder, fill_missing_vectors,
-        revision_key, semantic_results,
+        revision_key, semantic_results, write_with_vectors,
     };
 
     /// Counts `embed_documents` calls; vectors come from `FakeEmbedder`.
@@ -1365,6 +1365,197 @@ mod tests {
                 .map(|document| FakeEmbedder.embed_document(document))
                 .collect()
         }
+    }
+
+    /// Records every `embed_documents` batch and every single-document call.
+    #[derive(Default)]
+    struct RecordingEmbedder {
+        batches: std::cell::RefCell<Vec<Vec<String>>>,
+        singles: std::cell::RefCell<Vec<String>>,
+        fail: Cell<bool>,
+    }
+
+    impl RecordingEmbedder {
+        fn vector(text: &str) -> Vec<f32> {
+            vec![text.len() as f32, 1.0]
+        }
+    }
+
+    impl EmbeddingModel for RecordingEmbedder {
+        fn model_name(&self) -> &str {
+            "test-model"
+        }
+
+        fn revision(&self) -> &str {
+            "test-revision"
+        }
+
+        fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbeddingError> {
+            Ok(Self::vector(query))
+        }
+
+        fn embed_document(&self, document: &str) -> Result<Vec<f32>, EmbeddingError> {
+            self.singles.borrow_mut().push(document.to_owned());
+            Ok(Self::vector(document))
+        }
+
+        fn embed_documents(&self, documents: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            if self.fail.get() {
+                return Err(EmbeddingError::EmptyEmbedding);
+            }
+            self.batches
+                .borrow_mut()
+                .push(documents.iter().map(|text| (*text).to_owned()).collect());
+            Ok(documents.iter().map(|text| Self::vector(text)).collect())
+        }
+    }
+
+    fn remember_through_plan(
+        database: &mut Database,
+        embedder: &RecordingEmbedder,
+        content: impl Fn(usize) -> &'static str,
+    ) -> Result<crate::Memory, SemanticError> {
+        let mut pass = 0;
+        write_with_vectors(Some(embedder), |sink| {
+            pass += 1;
+            database.remember_with_graph_and_vectors(
+                content(pass),
+                "fact",
+                0.0,
+                &["global".to_owned()],
+                &[],
+                &[api_depends_on_retry()],
+                sink,
+            )
+        })
+    }
+
+    #[test]
+    fn a_write_embeds_once_before_its_transaction_and_stores_every_vector() {
+        let root = temp_root("plan-success");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let revision = revision_key(&embedder);
+
+        let memory = remember_through_plan(&mut database, &embedder, |_| "plan me").unwrap();
+
+        let batches = embedder.batches.borrow();
+        assert_eq!(batches.len(), 1, "one embed call for the whole write");
+        assert_eq!(batches[0].len(), 4, "memory, two entities and an edge");
+        assert!(embedder.singles.borrow().is_empty());
+        assert!(
+            database
+                .memory_embedding(memory.id, "test-model", &revision)
+                .unwrap()
+                .is_some()
+        );
+        for entity in database.list_entities().unwrap() {
+            assert!(
+                database
+                    .entity_embedding(entity.id, "test-model", &revision)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let edge = &database.list_all_edges().unwrap()[0];
+        assert!(
+            database
+                .edge_embedding(edge.id, "test-model", &revision)
+                .unwrap()
+                .is_some()
+        );
+        let stats = database.stats().unwrap();
+        assert_eq!((stats.memories, stats.entities, stats.edges), (1, 2, 1));
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_write_commits_nothing_when_the_embedder_fails() {
+        let root = temp_root("plan-failure");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        embedder.fail.set(true);
+
+        assert!(remember_through_plan(&mut database, &embedder, |_| "never stored").is_err());
+
+        let stats = database.stats().unwrap();
+        assert_eq!((stats.memories, stats.entities, stats.edges), (0, 0, 0));
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_document_the_plan_missed_is_embedded_live_and_stored() {
+        let root = temp_root("plan-missed");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let revision = revision_key(&embedder);
+
+        // The second pass asks for other content, as if the store had changed.
+        let memory = remember_through_plan(&mut database, &embedder, |pass| {
+            if pass == 1 {
+                "planned"
+            } else {
+                "changed meanwhile"
+            }
+        })
+        .unwrap();
+
+        assert_eq!(memory.content, "changed meanwhile");
+        assert_eq!(*embedder.singles.borrow(), ["changed meanwhile"]);
+        assert_eq!(embedder.batches.borrow().len(), 1);
+        assert_eq!(
+            database
+                .memory_embedding(memory.id, "test-model", &revision)
+                .unwrap(),
+            Some(RecordingEmbedder::vector("changed meanwhile"))
+        );
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_metadata_only_update_finishes_in_the_plan_pass_and_no_embedder_skips_it() {
+        let root = temp_root("plan-metadata");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let memory = database
+            .remember_with_graph(
+                "same content",
+                "fact",
+                0.0,
+                &["global".to_owned()],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let mut passes = 0;
+
+        let updated = write_with_vectors(Some(&embedder), |sink| {
+            passes += 1;
+            database.update_memory_with_vector(memory.id, "same content", "decision", 0.5, sink)
+        })
+        .unwrap();
+
+        assert!(updated);
+        assert_eq!(passes, 1, "committed in the first pass");
+        assert!(embedder.batches.borrow().is_empty() && embedder.singles.borrow().is_empty());
+        assert_eq!(
+            database.get_memory(memory.id).unwrap().unwrap().memory_type,
+            "decision"
+        );
+
+        let mut passes = 0;
+        write_with_vectors::<RecordingEmbedder, _>(None, |sink| {
+            passes += 1;
+            assert!(sink.is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(passes, 1);
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
     }
 
     fn temp_root(label: &str) -> std::path::PathBuf {

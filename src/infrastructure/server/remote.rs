@@ -1,5 +1,5 @@
 //! An embedding model that lives in the server. Whenever the server cannot be
-//! used, the same texts are embedded in-process, so results never depend on it.
+//! used, the same texts are embedded in-process, so a command works without it.
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -14,15 +14,20 @@ use crate::infrastructure::{
 };
 
 use super::{
-    Client, Hello, PROTOCOL_VERSION, ServerError, ServerPaths, TextKind,
+    Client, Hello, ServerError, ServerPaths, TextKind,
     protocol::{ASSUMED_DIMENSIONS, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS, MAX_FRAME_BYTES},
     transport::{self, Stream},
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
-/// An `embed` may wait for a busy server or for a model to load.
-const EMBED_TIMEOUT: Duration = Duration::from_secs(600);
+/// Until the server has reported its vector size its model may still be
+/// loading (or downloading), so an `embed` may take this long.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Once the model is known to be loaded, a request that outlasts this base
+/// plus a share per text is treated as a stalled server.
+const WARM_TIMEOUT: Duration = Duration::from_secs(30);
+const PER_TEXT_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Texts sent before the server has said how large its vectors are.
 const PROBE_TEXTS: usize = 16;
@@ -160,30 +165,51 @@ impl RemoteEmbedder {
 
     fn embed_remote(&self, kind: TextKind, texts: &[&str]) -> Result<Vec<Vec<f32>>, ServerError> {
         let mut vectors = Vec::with_capacity(texts.len());
+        let mut warnings: Vec<String> = Vec::new();
         let mut start = 0;
         while start < texts.len() {
             let end = start + self.chunk_len(&texts[start..]);
             let reply = self.request(kind, &texts[start..end])?;
-            if reply.vectors.len() != end - start {
-                return Err(ServerError::Protocol(format!(
-                    "the server returned {} vectors for {} texts",
-                    reply.vectors.len(),
-                    end - start
-                )));
-            }
-            if let Some(vector) = reply.vectors.first() {
-                self.link.borrow_mut().dimensions = Some(vector.len());
-            }
-            let mut notices = self.notices.borrow_mut();
+            self.check_vectors(&reply.vectors, end - start)?;
             for warning in reply.warnings {
-                if !notices.contains(&warning) {
-                    notices.push(warning);
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
                 }
             }
             vectors.extend(reply.vectors);
             start = end;
         }
+        let mut notices = self.notices.borrow_mut();
+        for warning in warnings {
+            if !notices.contains(&warning) {
+                notices.push(warning);
+            }
+        }
         Ok(vectors)
+    }
+
+    /// A reply is only trusted when it has one non-empty vector per text, all of
+    /// the length the server reported.
+    fn check_vectors(&self, vectors: &[Vec<f32>], expected: usize) -> Result<(), ServerError> {
+        let mut link = self.link.borrow_mut();
+        let dimensions = vectors.first().map_or(0, Vec::len);
+        let reported = link.dimensions;
+        let reason = if vectors.len() != expected {
+            format!("{} vectors for {expected} texts", vectors.len())
+        } else if dimensions == 0 || vectors.iter().any(|vector| vector.len() != dimensions) {
+            "empty vectors or vectors of different lengths".to_owned()
+        } else if reported.is_some_and(|reported| reported != dimensions) {
+            format!(
+                "{dimensions}-dimension vectors where {} were reported",
+                reported.unwrap_or_default()
+            )
+        } else {
+            link.dimensions = Some(dimensions);
+            return Ok(());
+        };
+        Err(ServerError::Protocol(format!(
+            "the server returned {reason}"
+        )))
     }
 
     /// How many leading texts fit one request and its reply.
@@ -213,14 +239,17 @@ impl RemoteEmbedder {
         let mut link = self.link.borrow_mut();
         let mut retried = false;
         loop {
-            let client = match link.client.as_mut() {
-                Some(client) => client,
-                None => {
-                    let (client, dimensions) = self.open()?;
-                    link.dimensions = link.dimensions.or(dimensions);
-                    link.client.insert(client)
-                }
-            };
+            if link.client.is_none() {
+                let (client, dimensions) = self.open()?;
+                link.dimensions = link.dimensions.or(dimensions);
+                link.client = Some(client);
+            }
+            let timeout = embed_timeout(link.dimensions.is_some(), texts.len());
+            let client = link
+                .client
+                .as_mut()
+                .expect("the connection was just opened");
+            client.stream().set_read_timeout(Some(timeout))?;
             match client.embed(kind, texts) {
                 Ok(reply) => return Ok(reply),
                 Err(error) if matches!(error, ServerError::Remote(_)) => return Err(error),
@@ -251,40 +280,25 @@ impl RemoteEmbedder {
             }
         })?;
         self.check(&hello)?;
-        client.stream().set_read_timeout(Some(EMBED_TIMEOUT))?;
         client.stream().set_write_timeout(Some(WRITE_TIMEOUT))?;
         Ok((client, hello.dimensions))
     }
 
     fn check(&self, hello: &Hello) -> Result<(), ServerError> {
-        let ours = &self.config;
-        let reason = if hello.protocol != PROTOCOL_VERSION {
-            format!(
-                "it speaks protocol {} and this gmem speaks {PROTOCOL_VERSION}",
-                hello.protocol
-            )
-        } else if hello.version != env!("CARGO_PKG_VERSION") {
-            format!(
-                "it is gmem {} and this is {}",
-                hello.version,
-                env!("CARGO_PKG_VERSION")
-            )
-        } else if hello.backend != ours.backend {
-            format!(
-                "it uses the {} backend and this command uses {}",
-                hello.backend, ours.backend
-            )
-        } else if (&hello.model, &hello.revision) != (&ours.model, &ours.revision) {
-            format!(
-                "it serves {}@{} and this command is configured for {}@{}",
-                hello.model, hello.revision, ours.model, ours.revision
-            )
-        } else {
-            return Ok(());
-        };
-        Err(ServerError::Failed(format!(
-            "{reason}; run `gmem server restart` to make them match"
-        )))
+        match super::mismatch(hello, &self.config) {
+            None => Ok(()),
+            Some(reason) => Err(ServerError::Failed(format!(
+                "{reason}; run `gmem server restart` to make them match"
+            ))),
+        }
+    }
+}
+
+fn embed_timeout(model_loaded: bool, texts: usize) -> Duration {
+    if model_loaded {
+        WARM_TIMEOUT + PER_TEXT_TIMEOUT * u32::try_from(texts).unwrap_or(u32::MAX)
+    } else {
+        LOAD_TIMEOUT
     }
 }
 
@@ -338,6 +352,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::infrastructure::server::PROTOCOL_VERSION;
     use crate::infrastructure::server::protocol::{
         Embedded, Request, Response, parse_request, read_frame, write_frame,
     };
@@ -348,6 +363,16 @@ mod tests {
     /// hangs up after the first `embed` of each connection, as the real
     /// server does with a connection that stays silent.
     fn fake_server(paths: &ServerPaths, model: &str) -> Arc<Mutex<Vec<usize>>> {
+        fake_server_returning_bad_vectors_from(paths, model, usize::MAX)
+    }
+
+    /// Like `fake_server`, but the `embed` request with this index (from 0)
+    /// and every later one is answered with an empty vector per text.
+    fn fake_server_returning_bad_vectors_from(
+        paths: &ServerPaths,
+        model: &str,
+        bad_from: usize,
+    ) -> Arc<Mutex<Vec<usize>>> {
         let listener = UnixListener::bind(&paths.socket).unwrap();
         let batches = Arc::new(Mutex::new(Vec::new()));
         let seen = batches.clone();
@@ -360,10 +385,15 @@ mod tests {
                     while let Ok(Some(frame)) = read_frame(&mut stream) {
                         let (response, hang_up) = match parse_request(&frame).unwrap() {
                             Request::Embed { texts, .. } => {
-                                seen.lock().unwrap().push(texts.len());
+                                let index = {
+                                    let mut seen = seen.lock().unwrap();
+                                    seen.push(texts.len());
+                                    seen.len() - 1
+                                };
+                                let width = if index >= bad_from { 0 } else { DIMENSIONS };
                                 let vectors = texts
                                     .iter()
-                                    .map(|text| vec![text.len() as f32; DIMENSIONS])
+                                    .map(|text| vec![text.len() as f32; width])
                                     .collect();
                                 let warnings = vec!["truncated".to_owned()];
                                 (Response::Embedded(Embedded { vectors, warnings }), true)
@@ -452,6 +482,50 @@ mod tests {
         remote.skip_server_until.set(None);
         remote.embed_query("x").unwrap();
         assert_eq!(*restarted.lock().unwrap(), [1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reply_with_empty_vectors_is_not_trusted_and_leaves_no_partial_warnings() {
+        let dir = test_dir("c");
+        let batches =
+            fake_server_returning_bad_vectors_from(&ServerPaths::new(&dir), "test/model", 1);
+        let remote = embedder(&dir, "test/model");
+
+        let texts = vec!["x"; 40];
+        let error = remote.embed_documents(&texts).unwrap_err();
+
+        assert!(matches!(error, EmbeddingError::Cache(_)), "{error}");
+        assert_eq!(*batches.lock().unwrap(), [PROBE_TEXTS, 24]);
+        let warnings = remote.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("embedding server not used"),
+            "{warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_that_reports_no_backend_is_called_unknown() {
+        let dir = test_dir("d");
+        let remote = embedder(&dir, "test/model");
+        let mut hello = Hello {
+            protocol: PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            pid: 0,
+            model: "test/model".to_owned(),
+            revision: "main".to_owned(),
+            backend: String::new(),
+            dimensions: None,
+            token_limit: None,
+            uptime_secs: 0,
+            idle_secs: 0,
+        };
+        let error = remote.check(&hello).unwrap_err().to_string();
+        assert!(error.contains("unknown backend"), "{error}");
+        hello.backend = remote.config.backend.clone();
+        assert!(remote.check(&hello).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

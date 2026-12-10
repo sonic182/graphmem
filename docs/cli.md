@@ -383,7 +383,7 @@ commands exit with code 2 and "not supported on Windows yet".
 
 | Command | Effect |
 | --- | --- |
-| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running with the configured model: prints `already running: ...` and exits 0. Running with a different model or revision: exits 1, asking for `restart`. Only the model and revision are compared; any other changed setting (backend, batch size, cache directory) needs `restart`. Exits 2 when embeddings are disabled. |
+| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running and usable by this configuration: prints `already running: ...` and exits 0. Running with a different model, revision, backend or gmem version, which commands would refuse to use: exits 1, asking for `restart`. Other changed settings (batch size, cache directory) are not compared and need `restart`. Exits 2 when embeddings are disabled. |
 | `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not. Exits 0 when nothing runs. |
 | `gmem server restart` | `stop`, then `start`. This is how a changed model or `config.toml` takes effect. |
 | `gmem server status` | Prints pid, socket, model, dimensions, uptime and idle seconds; exit 3 if no server runs. |
@@ -445,7 +445,16 @@ warning is printed once until the server works again.
 Warnings appear on stderr (and in the `warnings` array of `--format json`
 results) for the commands that report warnings: `remember`, `update` and
 `search`. The server's truncation warnings are reported the same way as the
-in-process ones. A request waits up to 10 minutes for a busy server.
+in-process ones. A request waits up to 10 minutes for a server that has not yet reported its
+vector size (its model may still be loading); once it has, a request that
+takes longer than 30 seconds plus 2 per text counts as a stalled server and
+falls back. Replies with empty vectors, vectors of different lengths, or of a
+length other than the reported one are not trusted and fall back the same way.
+
+A process picks the server once, when it first needs the model: one that starts
+while no `server.sock` exists embeds in-process for its whole life, even if a
+server starts later (start the server first, or restart the process). The
+back-off above only applies to processes that began with a server.
 
 `GRAPHMEM_SERVER=off` never contacts the server (for tests, evaluation and
 debugging). Any other value, or none, means automatic use. The server is never

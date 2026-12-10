@@ -126,17 +126,14 @@ pub fn start(
     restrict_data_dir(paths)?;
     let lock = FileLock::exclusive(&paths.lock, LOCK_NOTICE)?;
     match probe(paths)? {
-        Probe::Running(hello)
-            if hello.model == config.model && hello.revision == config.revision =>
-        {
-            return Ok(StartOutcome::AlreadyRunning(hello));
-        }
         Probe::Running(hello) => {
-            return Err(ServerError::Failed(format!(
-                "the server runs {} (revision {}) but {} (revision {}) is configured; \
-                 run `gmem server restart`",
-                hello.model, hello.revision, config.model, config.revision
-            )));
+            return match super::mismatch(&hello, config) {
+                None => Ok(StartOutcome::AlreadyRunning(hello)),
+                Some(reason) => Err(ServerError::Failed(format!(
+                    "the running server cannot serve this configuration: {reason}; \
+                     run `gmem server restart`"
+                ))),
+            };
         }
         other => clear_stale(paths, &other)?,
     }

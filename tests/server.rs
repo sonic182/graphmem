@@ -623,6 +623,15 @@ fn remember_and_search_give_the_same_answers_with_and_without_the_server() {
     );
 }
 
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A server that answers `hello` and then never answers `embed`.
 fn stalled_server(home: &Home, backend: &str) -> std::sync::mpsc::Receiver<()> {
     use graphmem::infrastructure::server::{Hello, protocol};
@@ -673,12 +682,14 @@ fn a_stalled_server_never_blocks_other_writers() {
     let embeds = stalled_server(&home, "cpu");
     let mut envs = unavailable_model(&home);
     envs.push(("GRAPHMEM_EMBEDDING_BACKEND".to_owned(), "cpu".to_owned()));
-    let mut stalled = Command::new(env!("CARGO_BIN_EXE_gmem"))
-        .args(["remember", "waits for the server"])
-        .env("GRAPHMEM_HOME", &home.dir)
-        .envs(envs.iter().map(|(name, value)| (name, value)))
-        .spawn()
-        .expect("gmem runs");
+    let stalled = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_gmem"))
+            .args(["remember", "waits for the server"])
+            .env("GRAPHMEM_HOME", &home.dir)
+            .envs(envs.iter().map(|(name, value)| (name, value)))
+            .spawn()
+            .expect("gmem runs"),
+    );
     embeds
         .recv_timeout(Duration::from_secs(15))
         .expect("the remember asked the server to embed");
@@ -688,7 +699,22 @@ fn a_stalled_server_never_blocks_other_writers() {
         &["remember", "unrelated"],
     );
 
-    stalled.kill().unwrap();
-    stalled.wait().unwrap();
+    drop(stalled);
     assert_eq!(code(&other), 0, "{other:?}");
+}
+
+#[test]
+fn start_refuses_a_server_with_another_backend() {
+    let home = Home::new();
+    let auto = [("GRAPHMEM_EMBEDDING_BACKEND", "auto")];
+    assert_eq!(code(&home.gmem_with(&auto, &["server", "start"])), 0);
+
+    let cpu = [("GRAPHMEM_EMBEDDING_BACKEND", "cpu")];
+    let refused = home.gmem_with(&cpu, &["server", "start"]);
+
+    assert_eq!(code(&refused), 1, "{refused:?}");
+    let errors = stderr(&refused);
+    assert!(errors.contains("auto backend"), "{errors}");
+    assert!(errors.contains("gmem server restart"), "{errors}");
+    assert_eq!(code(&home.gmem_with(&auto, &["server", "start"])), 0);
 }

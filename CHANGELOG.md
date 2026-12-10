@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Commands that embed use a running `gmem server` when its backend, model,
   revision and version match, and otherwise (or if the server fails) load the
   model in-process; mismatches and failures print one warning, and a
-  long-lived process looks for the server again after 30 seconds.
+  long-lived process that began with a server looks for it again after 30
+  seconds (one that began without a socket stays in-process).
   `remember` and `update` embed before opening their transaction.
   `GRAPHMEM_SERVER=off` bypasses the server. The server is never
   started automatically.
