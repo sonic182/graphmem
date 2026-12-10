@@ -14,17 +14,35 @@ use graphmem::infrastructure::model_cache::{ModelCache, ModelCacheError};
 const COMMIT: &str = "c1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f901";
 const FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
 
-fn temp_dir(name: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "graphmem-model-cache-{name}-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "graphmem-model-cache-{name}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn cache(root: &Path, revision: &str, endpoint: &str, token: Option<&str>) -> ModelCache {
@@ -47,6 +65,14 @@ struct Reply {
     status: u16,
     headers: Vec<(&'static str, String)>,
     body: &'static str,
+    length: bool,
+}
+
+impl Reply {
+    fn without_length(mut self) -> Self {
+        self.length = false;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,11 +101,10 @@ impl Server {
                     path,
                     authorization,
                 });
-                let mut head = format!(
-                    "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    reply.status,
-                    reply.body.len()
-                );
+                let mut head = format!("HTTP/1.1 {} OK\r\nConnection: close\r\n", reply.status);
+                if reply.length {
+                    head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+                }
                 for (name, value) in &reply.headers {
                     head.push_str(&format!("{name}: {value}\r\n"));
                 }
@@ -119,17 +144,27 @@ fn read_request(stream: &TcpStream) -> (String, Option<String>) {
     (path, authorization)
 }
 
-fn ok(body: &'static str, headers: Vec<(&'static str, String)>) -> Reply {
+fn reply(status: u16, headers: Vec<(&'static str, String)>, body: &'static str) -> Reply {
     Reply {
-        status: 200,
+        status,
         headers,
         body,
+        length: true,
     }
+}
+
+fn ok(body: &'static str, headers: Vec<(&'static str, String)>) -> Reply {
+    reply(200, headers, body)
+}
+
+fn redirect(location: String, mut headers: Vec<(&'static str, String)>) -> Reply {
+    headers.push(("Location", location));
+    reply(302, headers, "")
 }
 
 #[test]
 fn reads_an_existing_hub_cache_without_network() {
-    let root = temp_dir("offline");
+    let root = TempDir::new("offline");
     let repo = root.join("models--owner--model");
     fs::create_dir_all(repo.join("refs")).unwrap();
     fs::create_dir_all(repo.join("blobs")).unwrap();
@@ -162,23 +197,18 @@ fn reads_an_existing_hub_cache_without_network() {
 
 #[test]
 fn downloads_through_redirects_into_the_hub_layout_once() {
-    let root = temp_dir("download");
+    let root = TempDir::new("download");
     let server = Server::start(|path, port| match path {
-        "/owner/model/resolve/main/model.safetensors" => Reply {
-            status: 302,
-            headers: vec![
+        "/owner/model/resolve/main/model.safetensors" => redirect(
+            format!("http://localhost:{port}/cdn/blob"),
+            vec![
                 ("X-Repo-Commit", COMMIT.to_owned()),
                 ("X-Linked-Etag", "\"abc123\"".to_owned()),
-                ("Location", format!("http://localhost:{port}/cdn/blob")),
+                ("X-Linked-Size", "7".to_owned()),
             ],
-            body: "",
-        },
+        ),
         "/cdn/blob" => ok("weights", vec![("ETag", "\"cdn-etag\"".to_owned())]),
-        _ => Reply {
-            status: 404,
-            headers: vec![],
-            body: "",
-        },
+        _ => reply(404, vec![], ""),
     });
     let cache = cache(&root, "main", &server.endpoint(), Some("secret"));
 
@@ -202,6 +232,10 @@ fn downloads_through_redirects_into_the_hub_layout_once() {
         Path::new("../../blobs/abc123")
     );
     assert!(!repo.join("blobs/abc123.incomplete").exists());
+    assert!(
+        root.join(".locks/models--owner--model/abc123.lock")
+            .exists()
+    );
 
     let seen = server.seen();
     assert_eq!(seen.len(), 2);
@@ -221,16 +255,12 @@ fn downloads_through_redirects_into_the_hub_layout_once() {
 
 #[test]
 fn pinned_commit_skips_refs_and_failures_leave_nothing_behind() {
-    let root = temp_dir("pinned");
+    let root = TempDir::new("pinned");
     let server = Server::start(|path, _| {
         if path.ends_with("/config.json") {
             ok("{}", vec![("ETag", "W/\"deadbeef\"".to_owned())])
         } else {
-            Reply {
-                status: 500,
-                headers: vec![],
-                body: "boom",
-            }
+            reply(500, vec![], "boom")
         }
     });
     let cache = cache(&root, COMMIT, &server.endpoint(), None);
@@ -257,6 +287,133 @@ fn pinned_commit_skips_refs_and_failures_leave_nothing_behind() {
             .join("tokenizer.json")
             .exists()
     );
-    let leftovers = fs::read_dir(repo.join("blobs")).unwrap().count();
-    assert_eq!(leftovers, 2, "only the config blob and its lock remain");
+    assert_eq!(hub_files(&repo), ["deadbeef"]);
+}
+
+fn hub_files(repo: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(repo.join("blobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn etags_that_look_like_lock_files_cannot_clobber_blobs() {
+    let root = TempDir::new("lock-names");
+    let server = Server::start(|path, _| {
+        let etag = if path.ends_with("/config.json") {
+            "foo"
+        } else {
+            "foo.lock"
+        };
+        ok("content", vec![("ETag", etag.to_owned())])
+    });
+    let cache = cache(&root, COMMIT, &server.endpoint(), None);
+
+    cache.file("config.json").unwrap();
+    assert!(cache.file("tokenizer.json").is_err());
+
+    let repo = root.join("models--owner--model");
+    assert_eq!(hub_files(&repo), ["foo"]);
+    assert_eq!(
+        fs::read_to_string(repo.join("blobs/foo")).unwrap(),
+        "content"
+    );
+    assert!(root.join(".locks/models--owner--model/foo.lock").exists());
+}
+
+#[test]
+fn refuses_bodies_whose_length_cannot_be_verified() {
+    let root = TempDir::new("truncated");
+    let server = Server::start(|path, _| {
+        if path.ends_with("/config.json") {
+            ok(
+                "abcd",
+                vec![
+                    ("ETag", "short".to_owned()),
+                    ("X-Linked-Size", "10".to_owned()),
+                ],
+            )
+        } else {
+            ok("data", vec![("ETag", "unframed".to_owned())]).without_length()
+        }
+    });
+    let cache = cache(&root, COMMIT, &server.endpoint(), None);
+
+    let short = cache.file("config.json").unwrap_err().to_string();
+    assert!(short.contains("received 4 bytes, expected 10"), "{short}");
+    assert!(cache.file("tokenizer.json").is_err());
+
+    let repo = root.join("models--owner--model");
+    assert!(
+        hub_files(&repo).is_empty(),
+        "no blob or .incomplete may remain"
+    );
+    assert!(
+        !repo
+            .join("snapshots")
+            .join(COMMIT)
+            .join("config.json")
+            .exists()
+    );
+}
+
+#[test]
+fn follows_query_only_redirects_and_keeps_signed_urls_out_of_errors() {
+    let root = TempDir::new("query");
+    let origin_headers = || {
+        vec![
+            ("X-Repo-Commit", COMMIT.to_owned()),
+            ("X-Linked-Etag", "\"e1\"".to_owned()),
+        ]
+    };
+    let server = Server::start(move |path, _| match path {
+        "/owner/model/resolve/main/config.json" => {
+            redirect("?download=1".to_owned(), origin_headers())
+        }
+        "/owner/model/resolve/main/config.json?download=1" => ok("{}", origin_headers()),
+        "/owner/model/resolve/main/tokenizer.json" => {
+            redirect("?X-Amz-Signature=SECRET".to_owned(), origin_headers())
+        }
+        _ => reply(500, vec![], "boom"),
+    });
+    let cache = cache(&root, "main", &server.endpoint(), None);
+
+    let config = cache.file("config.json").unwrap();
+    assert_eq!(fs::read_to_string(config).unwrap(), "{}");
+
+    let error = cache.file("tokenizer.json").unwrap_err().to_string();
+    assert!(error.contains("500"), "{error}");
+    assert!(!error.contains("SECRET"), "{error}");
+}
+
+#[test]
+fn trusts_commit_and_etag_headers_only_from_the_endpoint_host() {
+    let root = TempDir::new("untrusted-hop");
+    let server = Server::start(|path, port| {
+        if path.ends_with("/model.safetensors") {
+            redirect(
+                format!("http://localhost:{port}/cdn"),
+                vec![("X-Repo-Commit", COMMIT.to_owned())],
+            )
+        } else {
+            ok(
+                "w",
+                vec![
+                    ("ETag", "real".to_owned()),
+                    ("X-Linked-Etag", "evil".to_owned()),
+                    ("X-Repo-Commit", "f".repeat(40)),
+                ],
+            )
+        }
+    });
+    let cache = cache(&root, "main", &server.endpoint(), None);
+
+    let path = cache.file("model.safetensors").unwrap();
+    let repo = root.join("models--owner--model");
+    assert!(path.starts_with(repo.join("snapshots").join(COMMIT)));
+    assert_eq!(hub_files(&repo), ["real"]);
+    assert_eq!(fs::read_to_string(repo.join("refs/main")).unwrap(), COMMIT);
 }

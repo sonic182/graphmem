@@ -167,7 +167,7 @@ pub fn embedding_config(
     if let Some(batch_size) = batch_size {
         validate_batch_size(batch_size)?;
     }
-    Ok(EmbeddingConfig {
+    let config = EmbeddingConfig {
         enabled: env::var("GRAPHMEM_EMBEDDINGS")
             .ok()
             .map(|value| value != "off")
@@ -187,11 +187,58 @@ pub fn embedding_config(
             .or(embedding.backend)
             .unwrap_or_else(|| "auto".to_owned()),
         batch_size,
-        hub: HubConfig {
-            endpoint: env_value("HF_ENDPOINT").unwrap_or_else(|| DEFAULT_HUB_ENDPOINT.to_owned()),
-            token: env_value("HF_TOKEN"),
-        },
+        hub: hub_config(&|name| env_value(name)),
+    };
+    validate_hub_path("model", &config.model)?;
+    validate_hub_path("revision", &config.revision)?;
+    Ok(config)
+}
+
+fn hub_config(env: &dyn Fn(&str) -> Option<String>) -> HubConfig {
+    HubConfig {
+        endpoint: env("HF_ENDPOINT").unwrap_or_else(|| DEFAULT_HUB_ENDPOINT.to_owned()),
+        token: hub_token(env),
+    }
+}
+
+/// Same sources and order as `hf-hub`: `HF_TOKEN`, the file at `HF_TOKEN_PATH`,
+/// then `<HF_HOME>/token`; `HF_HUB_DISABLE_IMPLICIT_TOKEN` turns all of them off.
+fn hub_token(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if env("HF_HUB_DISABLE_IMPLICIT_TOKEN").is_some() {
+        return None;
+    }
+    let read = |path: PathBuf| {
+        let token = fs::read_to_string(path).ok()?;
+        Some(token.trim().to_owned()).filter(|token| !token.is_empty())
+    };
+    env("HF_TOKEN")
+        .or_else(|| env("HF_TOKEN_PATH").and_then(|path| read(PathBuf::from(path))))
+        .or_else(|| read(hf_home(env)?.join("token")))
+}
+
+fn hf_home(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    env("HF_HOME").map(PathBuf::from).or_else(|| {
+        let cache = match env("XDG_CACHE_HOME") {
+            Some(xdg) => PathBuf::from(xdg),
+            None => directories::BaseDirs::new()?.home_dir().join(".cache"),
+        };
+        Some(cache.join("huggingface"))
     })
+}
+
+/// A model id or revision becomes part of cache paths and request URLs, so it
+/// must not climb out of the cache or reshape the URL.
+fn validate_hub_path(field: &str, value: &str) -> Result<(), ConfigError> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+');
+    let valid = value
+        .split('/')
+        .all(|part| !part.is_empty() && part != "." && part != ".." && part.chars().all(allowed));
+    if valid {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid(format!(
+        "embedding.{field} {value:?} may only contain letters, digits, '-', '_', '.', '+' and '/' separating non-empty names, without '.' or '..' components"
+    )))
 }
 
 pub fn validate_batch_size(batch_size: usize) -> Result<(), ConfigError> {
@@ -325,7 +372,8 @@ mod tests {
     use std::{env, fs};
 
     use super::{
-        ConfigOverrides, DEFAULT_MODEL, RetrievalOverrides, embedding_config, retrieval_config,
+        ConfigOverrides, DEFAULT_MODEL, RetrievalOverrides, embedding_config, hub_config,
+        retrieval_config, validate_hub_path,
     };
 
     #[test]
@@ -353,6 +401,68 @@ mod tests {
         assert_eq!(config.backend, "cpu");
         assert_eq!(config.batch_size, None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hub_settings_follow_hf_hub_precedence() {
+        let root = env::temp_dir().join(format!("graphmem-hub-config-{}", std::process::id()));
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let token_file = root.join("token-path");
+        fs::write(home.join("token"), "from-home\n").unwrap();
+        fs::write(&token_file, " from-path \n").unwrap();
+        let home_dir = home.to_str().unwrap().to_owned();
+        let path = token_file.to_str().unwrap().to_owned();
+        let hub = |vars: &[(&str, &str)]| {
+            let vars: Vec<_> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            hub_config(&|name| {
+                vars.iter()
+                    .find(|(candidate, _)| candidate == name)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        let home_only = [("HF_HOME", home_dir.as_str())];
+        let with_path = [
+            ("HF_HOME", home_dir.as_str()),
+            ("HF_TOKEN_PATH", path.as_str()),
+        ];
+        assert_eq!(hub(&[]).endpoint, "https://huggingface.co");
+        assert_eq!(
+            hub(&[("HF_ENDPOINT", "http://mirror")]).endpoint,
+            "http://mirror"
+        );
+        assert_eq!(hub(&home_only).token.as_deref(), Some("from-home"));
+        assert_eq!(hub(&with_path).token.as_deref(), Some("from-path"));
+        let with_env = [
+            ("HF_HOME", home_dir.as_str()),
+            ("HF_TOKEN_PATH", path.as_str()),
+            ("HF_TOKEN", "from-env"),
+        ];
+        assert_eq!(hub(&with_env).token.as_deref(), Some("from-env"));
+        let disabled = [
+            ("HF_TOKEN", "from-env"),
+            ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1"),
+        ];
+        assert_eq!(hub(&disabled).token, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_and_revision_cannot_escape_the_cache() {
+        for valid in ["main", "refs/pr/1", "v1.0+cpu", "owner/name"] {
+            assert!(validate_hub_path("revision", valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "", "..", "../x", "a/../b", "/abs", "a//b", "a\\b", "a?b", "a b", "a/.",
+        ] {
+            assert!(
+                validate_hub_path("revision", invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]
