@@ -91,6 +91,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prints a notice after a second and gives up after ten minutes.
 - A model pinned to a full commit hash in `revision` is now recognized as
   cached instead of logging "downloading model files" on every load.
+- Recovering a corrupt code index no longer fails intermittently with
+  `disk I/O error`. It now empties the database file in place instead of
+  deleting it and its `-wal` and `-shm` files, which let a process still
+  holding the old file delete the rebuilt index's WAL when it closed.
+  Recovery waits about 30 seconds for other processes that hold the index
+  open, then fails and asks to retry (the next run recovers). A process that
+  already had the old index open gets a corruption error until it reconnects,
+  so running the command again works.
 
 ### Removed
 

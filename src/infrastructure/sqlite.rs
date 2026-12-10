@@ -23,6 +23,8 @@ const FTS_SYNTAX_CHARACTERS: [char; 10] = ['(', ')', '{', '}', ':', ',', '"', '^
 pub enum StorageError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("another gmem process is holding the code index open; retry ({0})")]
+    IndexHeld(rusqlite::Error),
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("home directory is unavailable")]

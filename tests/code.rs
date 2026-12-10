@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
@@ -1352,6 +1353,101 @@ fn concurrent_processes_recover_from_a_corrupt_index() {
             );
         }
     }
+}
+
+#[test]
+fn recovering_a_corrupt_index_discards_its_leftover_wal() {
+    let sandbox = Sandbox::new("corrupt-wal");
+    sandbox.run(&["code", "find", "load_config"]);
+    let database = index_file(&sandbox);
+    let connection = rusqlite::Connection::open(&database).expect("index opens");
+    connection
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             INSERT INTO checkouts (root) VALUES ('/marker');",
+        )
+        .expect("marker row is committed to the WAL");
+    let crash = Sandbox::new("corrupt-wal-crash");
+    let crashed = crash
+        .home
+        .join(database.file_name().expect("index has a name"));
+    for suffix in ["", "-wal"] {
+        let copy = |path: &Path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        fs::copy(copy(&database), copy(&crashed)).expect("crash image is copied");
+    }
+    drop(connection);
+
+    fs::write(&crashed, vec![b'x'; 4096]).expect("index is corrupted");
+    let output = crash.run(&["code", "find", "load_config"]);
+    assert_eq!(
+        output,
+        "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+    );
+    let connection = rusqlite::Connection::open(&crashed).expect("index reopens");
+    let markers: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM checkouts WHERE root = '/marker'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("markers are counted");
+    assert_eq!(markers, 0);
+    let check: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity is checked");
+    assert_eq!(check, "ok");
+}
+
+/// Longer than the index's 5 second busy timeout, so a single wait cannot pass.
+#[cfg(unix)]
+const HOLD_PAST_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+#[cfg(unix)]
+#[test]
+fn recovery_waits_for_a_process_still_holding_the_index() {
+    let sandbox = Sandbox::new("corrupt-held");
+    sandbox.run(&["code", "find", "load_config"]);
+    let database = index_file(&sandbox);
+    let holder = rusqlite::Connection::open(&database).expect("index opens");
+    holder
+        .query_row("SELECT COUNT(*) FROM checkouts", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("holder reads the index");
+    // Closing any descriptor of the file would drop the holder's locks, so
+    // the descriptor that corrupts it is leaked.
+    let mut corrupt = fs::OpenOptions::new()
+        .write(true)
+        .open(&database)
+        .expect("index opens for writing");
+    corrupt
+        .write_all(&[b'x'; 4096])
+        .expect("index is corrupted");
+    std::mem::forget(corrupt);
+    let output = std::thread::scope(|scope| {
+        let recovery =
+            scope.spawn(|| sandbox.gmem(&sandbox.repo, &["code", "find", "load_config"]));
+        std::thread::sleep(HOLD_PAST_BUSY_TIMEOUT);
+        drop(holder);
+        recovery.join().expect("gmem thread finishes")
+    });
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+    );
+    assert_eq!(
+        sandbox.run(&["code", "find", "load_config"]),
+        String::from_utf8_lossy(&output.stdout)
+    );
 }
 
 #[cfg(unix)]

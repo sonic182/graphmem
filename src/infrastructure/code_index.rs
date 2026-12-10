@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
@@ -11,6 +14,12 @@ use crate::domain::{CodeSymbol, Coverage, SourcePoint};
 /// Bump when the schema or the extracted symbols change; a mismatch rebuilds
 /// the index from scratch, since it can always be regenerated from source.
 const INDEX_VERSION: i64 = 17;
+
+const BUSY_TIMEOUT_MS: u64 = 5000;
+
+/// A recovery attempt that starts just before this elapses can wait one more
+/// busy timeout, so recovery gives up after about 35 seconds.
+const RECOVERY_WAIT: Duration = Duration::from_secs(30);
 
 const LOCK_NOTICE: &str = "waiting for another gmem process to update the code index";
 
@@ -123,12 +132,8 @@ impl CodeIndex {
                 let lock = FileLock::exclusive(&lock_path(path), LOCK_NOTICE)?;
                 match Self::connect(path, Some(&lock)) {
                     Err(error) if is_corrupt(&error) => {
-                        for suffix in ["", "-wal", "-shm"] {
-                            let mut file = path.as_os_str().to_owned();
-                            file.push(suffix);
-                            remove_when_closed(Path::new(&file))?;
-                        }
-                        Self::connect(path, Some(&lock))
+                        reset_in_place(path)?;
+                        connect_waiting_for_holders(path, &lock)
                     }
                     result => result,
                 }
@@ -141,7 +146,9 @@ impl CodeIndex {
     /// wait on itself.
     fn connect(path: &Path, held: Option<&FileLock>) -> Result<Self> {
         let connection = Connection::open(path)?;
-        connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        connection.execute_batch(&format!(
+            "PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}; PRAGMA foreign_keys = ON;"
+        ))?;
         let index = Self {
             connection,
             lock_path: lock_path(path),
@@ -425,19 +432,40 @@ fn is_corrupt(error: &StorageError) -> bool {
     )
 }
 
-/// Deletes `path`, waiting briefly while another process still holds it open,
-/// which Windows refuses to delete.
-fn remove_when_closed(path: &Path) -> std::io::Result<()> {
-    let mut attempts = 0;
+/// Empties the database file without unlinking it. SQLite finds `-wal` and
+/// `-shm` by name, so a process still holding the old inode would otherwise
+/// share the new database's WAL and delete it when it closes. SQLite discards
+/// a leftover WAL of an empty database on its own. A process that already had
+/// the old index open gets `SQLITE_CORRUPT` until it reconnects.
+fn reset_in_place(path: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.set_len(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Switching the reset file to WAL needs every other connection to let go of
+/// it, so recovery waits for them, then fails with a hint to retry. The file
+/// is then left empty and the next run recovers normally.
+fn connect_waiting_for_holders(path: &Path, lock: &FileLock) -> Result<CodeIndex> {
+    let started = Instant::now();
     loop {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) if attempts >= 50 => return Err(error),
-            Err(_) => {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        match CodeIndex::connect(path, Some(lock)) {
+            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, message)))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) =>
+            {
+                if started.elapsed() >= RECOVERY_WAIT {
+                    return Err(StorageError::IndexHeld(rusqlite::Error::SqliteFailure(
+                        error, message,
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            Ok(()) => return Ok(()),
+            result => return result,
         }
     }
 }
