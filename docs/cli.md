@@ -1,21 +1,43 @@
 # CLI reference
 
-`gmem` is the human-facing CLI over the same SQLite store the MCP server
-(`gmem mcp`, see [docs/mcp.md](mcp.md)) uses. Every command opens the
+`gmem` is the CLI over the SQLite memory store. Every command opens the
 database at `~/.graphmem` by default; set `GRAPHMEM_HOME` to point at a
 different data directory (for example a separate dev store), and put
 `config.toml` there to configure embeddings (`[embedding]`, see
-[docs/mcp.md](mcp.md)) and retrieval tuning (`[retrieval]`, see the
+[docs/setup.md](setup.md#configuration)) and retrieval tuning (`[retrieval]`, see the
 [README](../README.md#configuration)). Run `gmem version` to print the installed
 binary version.
 
 Commands that access the store open their own connection. `gmem tui` keeps its connection open until
 you quit; press `r` to reload changes made by another process.
 
+## Output and exit codes
+
+`--format text|json` (default `text`, accepted before or after the subcommand)
+selects what a command prints on stdout. With `json`, every command that prints
+results writes one JSON document on a single line: the same data the text mode
+shows, with the field names of the stored records (`memory`, `scopes`,
+`entities`, `relations`, `score`, ...). Warnings, progress, and logs always go
+to stderr in both modes; commands that carry `warnings` also include them in
+the JSON. Errors are a plain-text message on stderr in both formats, plus a non-zero exit code. A closed stdout pipe (`gmem list | head`) ends the command quietly.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Any other failure (storage, embedding model, `git`, a `gmem code` failure such as an unknown revision or a missing file, ...) |
+| `2` | Invalid request: bad or out-of-range argument, empty content or type, a non-finite or out-of-range importance, an empty relation, malformed or oversized (over 4 MiB) `--json -` payload, invalid configuration value (such as `--retrieval-damping 2`), invalid or read-only scope, `flush` without `--yes`, unknown `GRAPHMEM_SOURCE` |
+| `3` | A memory or entity was not found |
+
+`GRAPHMEM_SOURCE=agent` makes `search` and `show` log their recall events with
+source `agent` instead of `cli`, so [`gmem health`](#gmem-health) can tell
+agent traffic from manual use. Rows logged by the removed MCP server keep
+source `mcp`.
+
 ## Global options
 
 | Flag | Overrides | Notes |
 | --- | --- | --- |
+| `--format <text\|json>` | | Output format, see above. |
 | `--embedding-batch-size <n>` | `GRAPHMEM_EMBEDDING_BATCH_SIZE`, then `[embedding] batch_size` | Texts per embedding model call. Defaults to 1 on CPU, 16 on CUDA. Must be at least 1. |
 | `--retrieval-seed-top-k <n>` | `GRAPHMEM_RETRIEVAL_SEED_TOP_K`, then `[retrieval] seed_top_k` | Memories kept as PageRank seeds. Must be at least 1. |
 | `--retrieval-seed-temperature <f>` | `GRAPHMEM_RETRIEVAL_SEED_TEMPERATURE`, then `[retrieval] seed_temperature` | Softmax temperature over the top-k seeds; lower sharpens. Must be in `(0, 1]`. |
@@ -23,8 +45,7 @@ you quit; press `r` to reload changes made by another process.
 | `--retrieval-entity-anchor-weight <f>` | `GRAPHMEM_RETRIEVAL_ENTITY_ANCHOR_WEIGHT`, then `[retrieval] entity_anchor_weight` | Boost for entities named in the query. Must be in `[0, 1]`. |
 | `--retrieval-damping <f>` | `GRAPHMEM_RETRIEVAL_DAMPING`, then `[retrieval] damping` | Personalized PageRank damping. Must be in `(0, 1)`. |
 
-All six are accepted before or after the subcommand, and apply to `gmem mcp`
-too. Resolution is **per field**, highest priority first:
+All six are accepted before or after the subcommand. Resolution is **per field**, highest priority first:
 
 ```
 environment variable  >  command-line flag  >  config.toml  >  built-in default
@@ -45,21 +66,51 @@ Store a new narrative memory.
 | `--type <memory_type>` | `observation` | Free-text category, e.g. `decision`, `convention`, `constraint`. |
 | `--importance <0.0-1.0>` | `0.0` | How costly it would be for a future task to miss this. |
 | `--scope <scope>` (repeatable) | the current repo scope, or `global` outside a repo | Only the current repository and `global` may be attached. Foreign scopes reject the entire call. |
+| `--entity <kind:name>` (repeatable) | none | Entities attached to the memory for graph-assisted recall. |
+| `--json -` | | Read the whole memory from stdin instead of flags and `<content>`. |
 
-The CLI cannot attach entities or relations to a memory, and there is no CLI
-equivalent of the `relate` tool — both are MCP-only (the `remember` tool's
-`entities`/`relations` fields, and the `relate` tool).
+`--json -` takes `{"content", "memory_type" (or "type"), "importance",
+"scopes", "entities": [{"kind", "name"}], "relations": [{"source": {"kind",
+"name"}, "relation", "target": {"kind", "name"}, "metadata"}]}`; only `content`
+is required, and unknown fields are rejected. Relations are only available
+this way. Relation endpoints are stored as entities and linked to the memory.
 
 When embeddings are enabled, the memory's vector is computed and stored in
 the same transaction as the memory, loading the model on first use. If the
 model cannot load or embed, the command exits non-zero and nothing is stored.
 
-Prints `remembered: <id>`.
+Prints `remembered: <id>`; with `--format json`, the stored memory, its scopes,
+and any embedding warnings.
 
 ```sh
 gmem remember "Use cargo nextest for integration tests" \
-  --type convention --importance 0.7 --scope repo:/absolute/path/to/project
+  --type convention --importance 0.7 --entity tool:nextest
+echo '{"content": "Billing reads sessions", "relations": [{"source": {"kind": "service", "name": "billing"}, "relation": "reads", "target": {"kind": "database", "name": "sessions"}}]}' \
+  | gmem remember --json -
 ```
+
+## `gmem update <id>`
+
+Revise a memory in place; fields you leave out keep their stored value.
+
+| Flag | Notes |
+| --- | --- |
+| `--content <text>` | Replacement text. Changed content is re-embedded in the same transaction. |
+| `--type <memory_type>` | Replacement category. |
+| `--importance <0.0-1.0>` | Replacement importance. |
+| `--scope <scope>` (repeatable) | Scopes to find the memory in, as for `gmem forget`. Scopes cannot be changed. |
+| `--json -` | Read the fields from stdin in the shape `gmem show --format json` prints (`{"memory": {"content", "memory_type", "importance"}}`; other fields are ignored), so a shown memory can be edited and written back. Flags override it. |
+
+Exits with `2` when nothing is given to change or the payload's `memory.id` is a different memory, and `3` when the memory does not
+exist. Only a memory whose scopes are all the current repository or `global`
+can be updated. Prints `updated: <id>`.
+
+## `gmem relate <source> <relation> <target>`
+
+Store a directed relation between two entities in the unscoped graph, creating
+the entities if needed. `source` and `target` are `kind:name`; `--metadata
+<text>` attaches free text. Prints `related: kind:name -relation-> kind:name`.
+Relating the same triple again returns the existing relation.
 
 ## `gmem list`
 
@@ -68,13 +119,18 @@ List memories, newest first, no ranking.
 | Flag | Default |
 | --- | --- |
 | `--scope <scope>` (repeatable) | current repository + `global` |
-| `--limit <n>` | `50` |
+| `--type <memory_type>` | all types; matched ignoring case |
+| `--limit <n>` | `50` (1-100) |
 | `--offset <n>` | `0` |
 
 Explicit scopes select those projects plus `global`, without adding the current
 repository. Checkout roots and common Git directories resolve to the same scope.
 
-Output: one line per memory, tab-separated `id`, `memory_type`, `content`.
+Output: one line per memory, tab-separated `id`, `memory_type`, `content`. With
+`--format json`: `{"memories": [...], "next_offset": n | null}`, each memory
+flat (the memory fields plus `scopes` and `entities`, not the nested `show`
+shape that `gmem update --json -` reads); pass `next_offset` as `--offset` for the next
+page.
 
 ## `gmem show <id>`
 
@@ -83,9 +139,11 @@ entities as `kind:name`, the relations between them, content). Edges are not
 owned by a memory, so a relation between two of its entities may have been
 stored with another memory. A successful `show` updates `last_accessed_at` and
 increments `access_count`; `list` does not. Exits non-zero with `memory not found` if the
-id doesn't exist or belongs to an unselected project. Repeat `--scope <scope>`
+id doesn't exist or belongs to an unselected project (exit code `3`). Repeat `--scope <scope>`
 to read another project's memory; global memories are always included. Without
-that flag, only the current repository plus global is selected.
+that flag, only the current repository plus global is selected. With
+`--format json` it prints `{"memory", "scopes", "entities", "relations"}`; the
+`memory` object is what `gmem update --json -` reads back.
 
 ## `gmem tokens [TEXT]`
 
@@ -110,9 +168,10 @@ without it, the current repository plus `global`. `limit` is the model's
 
 Semantic recall (embeddings + graph context via Personalized PageRank). If
 embeddings are disabled, or the model fails to load, it reports the failure
-on stderr and falls back to SQLite FTS5 lexical ranking — the same fallback
-the MCP `recall` tool uses. Unlike `recall`, the CLI has no flag to force
-lexical search.
+on stderr and falls back to SQLite FTS5 lexical ranking. `--lexical` forces
+that ranking without loading the model: words, `"quoted phrases"`, and `prefix*`
+terms match if any of them does, ranked by BM25, and an uppercase `AND`, `OR`,
+`NOT`, or `NEAR` switches to exact FTS5 syntax.
 Each returned result updates `last_accessed_at` and increments `access_count`.
 Every search, including one that returns nothing, is also written to the recall
 log that [`gmem health`](#gmem-health) reads.
@@ -120,10 +179,13 @@ log that [`gmem health`](#gmem-health) reads.
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `--scope <scope>` (repeatable) | current repository + `global` | Explicit scopes replace the project selection, but still include `global`. Reads do not change the destination of later writes. |
-| `--limit <n>` | `10` | |
+| `--type <memory_type>` | all types | Narrows the candidates before ranking; matched ignoring case. |
+| `--lexical` | off | Rank with SQLite FTS5 instead of embeddings. |
+| `--limit <n>` | `10` | 1-100 |
 
 Output: one line per result, tab-separated `score`, `id`, `memory_type`,
-`content`.
+`content`. With `--format json`: `{"results": [{"memory", "score"}], "warnings":
+[...]}`.
 
 ## `gmem graph <kind> <name>`
 
@@ -138,13 +200,16 @@ narrative memories).
 
 Output: first line is the entity (`kind`, `name`, `canonical_name`), then one
 line per hop per path (`depth`, `direction`, `relation`, `entity kind`,
-`entity name`), paths separated by blank lines.
+`entity name`), paths separated by blank lines. With `--format json`:
+`{"entity", "paths": [{"hops": [{"entity", "edge", "direction"}]}]}`. Exits
+with `3` if the entity does not exist.
 
 ## `gmem forget <id>`
 
-Permanently delete one memory. Prints `forgot: <id>`. Exits non-zero with
-`memory not found` if the id doesn't exist. Only memories whose scopes are all
-current-repository or `global` may be deleted. A known foreign id, including a
+Permanently delete one memory. Prints `forgot: <id>`. Exits with `3` and
+`memory not found` if the id doesn't exist. `--scope <scope>` (repeatable)
+selects the scopes to find it in, as for `gmem show`. Only memories whose
+scopes are all current-repository or `global` may be deleted. A known foreign id, including a
 memory shared with global, produces a clear read-only-scope error without changes.
 
 ## `gmem tui`
@@ -175,12 +240,19 @@ Delete **everything** — all memories, scopes, entities, and edges in the
 active data directory, provided every memory is writable from the current
 repository. If any memory belongs to a foreign scope (including shared memories),
 the entire operation is refused without deletion. Requires `--yes`; without it,
-exits non-zero with `refusing to flush; rerun with --yes`. There is no undo.
+exits non-zero with `refusing to flush; rerun with --yes` (exit code `2`). There is no undo.
 
 ## `gmem scopes`
 
-List every scope in the store: one line per scope, tab-separated `id`,
-`name`.
+List the stored scopes plus the current scope and `global`, even when empty:
+one line per scope, tab-separated `name`, `current` or `-`, and `writable` or
+`read-only`. With `--format json`: `{"current_scope", "scopes": [{"name",
+"is_current", "writable"}]}`.
+
+## `gmem stats`
+
+Totals for the store: `memories`, `scopes`, `entities`, and `edges`, one
+`name: count` line each (`--format json`: an object). Read-only.
 
 ## `gmem reembed`
 
@@ -232,7 +304,8 @@ non-zero with that error instead of silently doing nothing.
 **One failing record never blocks the rest of the store**: `reembed` still
 visits every memory, entity, and edge even if some individual record fails
 to embed. Each failure is printed with the record's kind and id, and the
-command exits non-zero if any occurred, but every other record still gets
+command exits with `1` if any occurred (with `--format json` the stats object
+is still printed on stdout first), but every other record still gets
 migrated in the same pass — re-run `gmem reembed` afterward and only the
 still-failing records are retried (everything else is already current and
 skipped per the idempotency check above).
@@ -260,8 +333,7 @@ embeddings (correctly: the resulting vector is expected to be
 device-independent), so `gmem reembed` after only a `backend` change is a
 near-instant no-op, not a recompute.
 
-Not exposed as an MCP tool — this is a one-shot operator/maintenance action
-taken after a config change, not something an MCP client needs mid-session.
+This is a one-shot maintenance action taken after a config change.
 
 ## `gmem health`
 
@@ -277,7 +349,7 @@ The report has three parts:
 - **Totals**: memories that were never accessed (`access_count` is 0) and idle
   memories, overall and per `memory_type`.
 - **Recall log**: events recorded since schema version 2, grouped by `source`
-  (`cli` or `mcp`) and `kind` (`search` or `inspect`), with how many searches
+  (`cli`, `agent` when `GRAPHMEM_SOURCE=agent`, or `mcp` for rows logged by older versions) and `kind` (`search` or `inspect`), with how many searches
   returned nothing and how many distinct memories were returned at least once.
   Events are recorded from the upgrade on, so older recalls are not counted.
 - **Stale paths**: memories whose `**Where**` section cites a file or directory
@@ -296,8 +368,7 @@ retrieval, not usefulness.
 
 Print the resolved database path and a health status line. Currently a
 fixed `status: healthy` if the database opened at all — there is no deeper
-check yet. Store counts are available via the `stats` MCP tool; there is no
-CLI equivalent.
+check yet. `gmem stats` prints the store counts.
 
 ## `gmem code`
 
@@ -309,6 +380,18 @@ which can be deleted and rebuilt at any time. Different index versions use
 separate files. Older caches, including legacy `code.sqlite`, are left untouched;
 delete them only when no older binary uses them.
 
+`--root <DIR>` (before or after the subcommand) selects the checkout, or any
+directory inside it, instead of the current directory; `gmem code index [PATH]`
+prefers `PATH`. `outline` and `imports` take `--offset <n>` and `--limit <n>`
+(default: everything) and end with `next_offset <n> of <total>` when more
+remain; `diff` takes `--limit <n>` changed files. With `--format json`,
+`outline` and `imports` print `{"path", "language", "coverage", "symbols":
+[{"depth", "name", "kind", "start", "end", "signature", ...}], "total",
+"next_offset"}` (a symbol's `parent` indexes the file's full outline, so with `--depth`, `--offset`, or `--limit` it can name a symbol that is not on the page; use `depth`), `find` prints `{"hits": [{"path", "language", "freshness",
+"parent", "symbol"}], "total", "truncated"}`, `diff` prints `{"base", "head",
+"files": [{"path", "old_path", "status", "coverage", "symbols": [{"change",
+"symbol"}]}], "skipped", "total"}`, and `index` prints its counts.
+
 - `gmem code index [PATH]` indexes the tracked and untracked, non-ignored
   source files of the checkout containing `PATH` (default: the current
   directory). Unchanged files are skipped by size and modification time, and
@@ -317,7 +400,7 @@ delete them only when no older binary uses them.
   the process; also `GRAPHMEM_CODE_INDEX_THREADS`). Symlinks, binary files, `*.min.js`, files over 1 MiB, and anything
   past the first `[code] max_files` source files (default 20,000; also
   `GRAPHMEM_CODE_MAX_FILES`) are not indexed. Progress goes to stderr.
-- `gmem code outline <FILE>` prints `path`, language, and coverage, then one
+- `gmem code outline <FILE> [--depth N]` prints `path`, language, and coverage, then one
   line per symbol as `start-end<TAB>kind name`, indented by nesting, followed
   by a tab and the symbol's first source line when that shows parameters,
   types, or values the name does not. The file is re-indexed first if it
@@ -327,8 +410,20 @@ delete them only when no older binary uses them.
   if it changed. Imports are reported as written (quotes included where the
   language has them), cut at 160 characters, and not resolved to files. Only
   import forms the parser recognises are listed, even when coverage is
-  `complete`; see `code_imports` in [mcp.md](mcp.md#code-navigation-tools) for
-  the forms, and use text search for loading through other APIs.
+  `complete`. Listed forms include Rust `use` and `extern crate`;
+  JavaScript/TypeScript `import`, `export ... from`, `require()`, `import()`,
+  and `import x = require()`; Ruby `require`, `require_relative`, and `load`;
+  PHP `use`, `require`, and `include` (with `_once`); Bash `source` and `.`.
+  Use text search for loading through other APIs. Imports nested in functions
+  or modules are listed without their scope.
+- `gmem code diff <BASE> [HEAD]` (HEAD defaults to `HEAD`) compares the merge
+  base of `BASE` and `HEAD` with `HEAD`, as a pull request does, without the
+  index: it prints one `path<TAB>status` line per changed file, then
+  `  <+|-|~> start-end<TAB>kind name` for each symbol added, removed, or
+  modified. It is structural: a renamed symbol is one removal plus one
+  addition, and an edit inside a nested symbol is reported on that symbol
+  only. Files that are skipped, or whose coverage is `partial`, need `git diff`.
+  `--limit <n>` caps the changed files.
 - `gmem code find <QUERY> [--kind KIND] [--limit N]` refreshes the index, then
   prints `path:start-end<TAB>kind name` for each match, followed by
   tab-separated `in <parent>` when it is nested, `stale` or `missing` when the
@@ -349,10 +444,3 @@ gmem code outline lib/demo_web/components/core_components.ex
 gmem code find flash
 # lib/demo_web/components/core_components.ex:8-15	function flash/1	in DemoWeb.CoreComponents	def flash(assigns) do
 ```
-
-## `gmem mcp`
-
-Run the MCP server over stdio (newline-delimited JSON-RPC 2.0). See
-[docs/mcp.md](mcp.md) for the tool contract, and the `gmem-development`
-skill's `scripts/mcp_smoke.py` for a dependency-free way to smoke-test it by
-hand.

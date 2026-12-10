@@ -15,6 +15,8 @@ Prepare a consistent release change. Do not commit, tag, push, publish, or creat
 3. If the user names a version, validate it as SemVer. If they ask for a patch, minor, or major bump, calculate the next version from the current one. Ask only when the requested bump is ambiguous.
 4. Use `date +%F` for the release date.
 
+Prereleases (for example `0.19.0-alpha.1`) use the same files and steps: the tag is the bare version, the changelog section is `## [0.19.0-alpha.1] - <date>`, and its compare link uses the previous tag (a prerelease or stable one). The release workflow publishes any tag containing `-` as a GitHub prerelease, so it never becomes "latest".
+
 Release version declarations:
 
 - `Cargo.toml` — `graphmem` crate
@@ -22,11 +24,10 @@ Release version declarations:
 - `package.json` — OpenCode and pi package
 - `plugin/.claude-plugin/plugin.json` — Claude Code plugin
 - `plugin/.codex-plugin/plugin.json` — Codex plugin
-- `server.json` — MCP Registry entry; both `version` fields (top level and `packages[0]`)
 
 ## 2. Update the release files
 
-1. Set the target version in `Cargo.toml`, `package.json`, both plugin manifests, and both `version` fields in `server.json`.
+1. Set the target version in `Cargo.toml`, `package.json`, and both plugin manifests.
 2. In `CHANGELOG.md`, retain an empty `## [Unreleased]` section and move its completed entries under `## [<version>] - <date>`.
 3. Use GitHub comparison links for changelog version references, not release-page
    links. Compare the previous released version with the target version, and move

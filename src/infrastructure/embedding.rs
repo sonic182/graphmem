@@ -1,24 +1,23 @@
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::{bert, distilbert, qwen3};
-use hf_hub::{HFClient, HFError, HFRepositorySync, RepoTypeModel, split_id};
 use serde::Deserialize;
 use thiserror::Error;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams};
 
 use crate::infrastructure::config::EmbeddingConfig;
+use crate::infrastructure::model_cache::{ModelCache, ModelCacheError};
 use crate::infrastructure::modernbert;
 
 #[derive(Debug, Error)]
 pub enum EmbeddingError {
     #[error("model file access failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("model download failed: {0}")]
-    Hub(#[from] HFError),
+    #[error("model cache failed: {0}")]
+    Cache(#[from] ModelCacheError),
     #[error("model configuration failed: {0}")]
     Json(#[from] serde_json::Error),
     #[error("model inference failed: {0}")]
@@ -44,6 +43,8 @@ struct ModelTypeProbe {
 struct MaxLengthProbe {
     max_position_embeddings: Option<usize>,
 }
+
+const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
 
 // Attention memory grows quadratically with sequence length; keep CPU inference bounded.
 pub const MAX_EMBEDDING_TOKENS: usize = 2048;
@@ -92,16 +93,16 @@ impl Embedder {
     pub fn load(config: &EmbeddingConfig) -> Result<Self, EmbeddingError> {
         let (device, backend) = select_device(&config.backend)?;
         tracing::info!(model = %config.model, revision = %config.revision, backend, "checking local embedding model cache");
-        let repository = model_repository(config)?;
-        if cached_model_files(config) {
+        let cache = ModelCache::new(config);
+        if cache.has_files(&MODEL_FILES) {
             tracing::info!(model = %config.model, revision = %config.revision, "loading model from cache");
         } else {
             tracing::info!(model = %config.model, revision = %config.revision, "downloading model files");
         }
-        let config_path = model_file(&repository, &config.revision, "config.json")?;
-        let tokenizer_path = model_file(&repository, &config.revision, "tokenizer.json")?;
+        let config_path = cache.file("config.json")?;
+        let tokenizer_path = cache.file("tokenizer.json")?;
         tracing::info!(model = %config.model, revision = %config.revision, "loading embedding weights");
-        let weights_path = model_file(&repository, &config.revision, "model.safetensors")?;
+        let weights_path = cache.file("model.safetensors")?;
         let config_bytes = std::fs::read(config_path)?;
         let model_type = serde_json::from_slice::<ModelTypeProbe>(&config_bytes)?.model_type;
         let mut tokenizer = Tokenizer::from_file(tokenizer_path)
@@ -393,38 +394,6 @@ fn normalize(vector: Vec<f32>) -> Result<Vec<f32>, EmbeddingError> {
     Ok(vector.into_iter().map(|value| value / norm).collect())
 }
 
-fn model_repository(
-    config: &EmbeddingConfig,
-) -> Result<HFRepositorySync<RepoTypeModel>, EmbeddingError> {
-    let client = HFClient::builder()
-        .cache_dir(&config.cache_dir)
-        .build_sync()?;
-    let (owner, name) = split_id(&config.model);
-    Ok(client.model(owner, name))
-}
-
-fn model_file(
-    repository: &HFRepositorySync<RepoTypeModel>,
-    revision: &str,
-    filename: &str,
-) -> Result<PathBuf, EmbeddingError> {
-    // Preserve cache-first loading; hf-hub 1.x otherwise checks the network on every branch lookup.
-    match repository
-        .download_file()
-        .filename(filename)
-        .revision(revision)
-        .local_files_only(true)
-        .send()
-    {
-        Err(HFError::LocalEntryNotFound { .. }) => Ok(repository
-            .download_file()
-            .filename(filename)
-            .revision(revision)
-            .send()?),
-        result => Ok(result?),
-    }
-}
-
 /// The active embedding configuration with the exact token limit read from
 /// the checkpoint's `config.json`. Reading this fetches (or reads from the
 /// local cache) only `config.json`, not the model weights.
@@ -445,8 +414,7 @@ pub fn embedding_details(config: &EmbeddingConfig) -> Result<EmbeddingDetails, E
     if !config.enabled {
         return Ok(details);
     }
-    let repository = model_repository(config)?;
-    let config_path = model_file(&repository, &config.revision, "config.json")?;
+    let config_path = ModelCache::new(config).file("config.json")?;
     let config_bytes = std::fs::read(config_path)?;
     details.max_tokens = token_limit(&config_bytes)?;
     Ok(details)
@@ -465,18 +433,10 @@ impl TokenCounter {
     /// Fails when `config.json` or `tokenizer.json` is not in the cache; they
     /// are downloaded by the first embedding call.
     pub fn load(config: &EmbeddingConfig) -> Result<Self, EmbeddingError> {
-        let repository = model_repository(config)?;
-        let config_bytes = fs::read(cached_model_file(
-            &repository,
-            &config.revision,
-            "config.json",
-        )?)?;
-        let mut tokenizer = Tokenizer::from_file(cached_model_file(
-            &repository,
-            &config.revision,
-            "tokenizer.json",
-        )?)
-        .map_err(|error| EmbeddingError::Tokenizer(error.to_string()))?;
+        let cache = ModelCache::new(config);
+        let config_bytes = fs::read(cache.cached_file("config.json")?)?;
+        let mut tokenizer = Tokenizer::from_file(cache.cached_file("tokenizer.json")?)
+            .map_err(|error| EmbeddingError::Tokenizer(error.to_string()))?;
         // The checkpoint's own truncation and padding settings must not change the count.
         tokenizer
             .with_truncation(None)
@@ -502,42 +462,6 @@ impl TokenCounter {
             .map_err(|error| EmbeddingError::Tokenizer(error.to_string()))?
             .len())
     }
-}
-
-fn cached_model_file(
-    repository: &HFRepositorySync<RepoTypeModel>,
-    revision: &str,
-    filename: &str,
-) -> Result<PathBuf, EmbeddingError> {
-    match repository
-        .download_file()
-        .filename(filename)
-        .revision(revision)
-        .local_files_only(true)
-        .send()
-    {
-        Err(HFError::LocalEntryNotFound { .. }) => Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{filename} is not cached; run a search with embeddings enabled once to download the model"),
-        )
-        .into()),
-        result => Ok(result?),
-    }
-}
-
-fn cached_model_files(config: &EmbeddingConfig) -> bool {
-    let repository = config
-        .cache_dir
-        .join(format!("models--{}", config.model.replace('/', "--")));
-    let revision = match fs::read_to_string(repository.join("refs").join(&config.revision)) {
-        Ok(revision) => revision.trim().to_owned(),
-        Err(_) => return false,
-    };
-    let snapshot = repository.join("snapshots").join(revision);
-    ["config.json", "tokenizer.json", "model.safetensors"]
-        .iter()
-        .map(|file| snapshot.join(file))
-        .all(|file| file.is_file())
 }
 
 fn select_device(requested: &str) -> Result<(Device, &'static str), EmbeddingError> {
@@ -583,8 +507,6 @@ impl EmbeddingModel for Embedder {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-
-    use std::path::PathBuf;
 
     use super::{Embedder, embedding_details, qwen_embedding_weight_name, token_limit};
     use crate::infrastructure::config::{ConfigOverrides, EmbeddingConfig, embedding_config};
@@ -673,9 +595,10 @@ mod tests {
             enabled: false,
             model: "some/model".to_owned(),
             revision: "main".to_owned(),
-            cache_dir: PathBuf::from("/nonexistent"),
+            cache_dir: std::path::PathBuf::from("/nonexistent"),
             backend: "cpu".to_owned(),
             batch_size: None,
+            hub: Default::default(),
         };
         let details = embedding_details(&config).unwrap();
         assert!(!details.enabled);

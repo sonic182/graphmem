@@ -1150,3 +1150,236 @@ fn config_can_disable_the_code_tools() {
             .contains("\"auto\" or a positive integer")
     );
 }
+
+#[test]
+fn code_commands_print_json_and_page_from_an_explicit_root() {
+    let sandbox = Sandbox::new("json");
+    let root = sandbox.repo.to_str().expect("repo path is UTF-8");
+    let outside = |args: &[&str]| {
+        let output = sandbox.gmem(&sandbox.root, args);
+        assert!(
+            output.status.success(),
+            "gmem {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("stdout is JSON")
+    };
+    let path = "lib/demo_web/components/core_components.ex";
+
+    let found = outside(&["code", "find", "flash", "--root", root, "--format", "json"]);
+    assert_eq!(found["hits"][0]["path"], path);
+    assert_eq!(found["hits"][0]["symbol"]["name"], "flash/1");
+
+    let page = outside(&[
+        "code", "outline", path, "--root", root, "--offset", "1", "--limit", "2", "--format",
+        "json",
+    ]);
+    assert_eq!(page["symbols"].as_array().unwrap().len(), 2);
+    assert_eq!(page["next_offset"], 3);
+    assert_eq!(page["symbols"][0]["depth"], 1);
+    let text = sandbox.gmem(
+        &sandbox.root,
+        &["code", "outline", path, "--root", root, "--limit", "1"],
+    );
+    assert!(String::from_utf8_lossy(&text.stdout).contains("next_offset 1 of"));
+
+    let imports = outside(&["code", "imports", path, "--root", root, "--format", "json"]);
+    assert_eq!(imports["symbols"][0]["name"], "Phoenix.Component");
+
+    git(&sandbox.repo, &["add", "."]);
+    git(&sandbox.repo, &["commit", "-q", "-m", "base"]);
+    fs::write(
+        sandbox.repo.join("app/extra.py"),
+        "def added_symbol():\n    pass\n",
+    )
+    .expect("new file is written");
+    git(&sandbox.repo, &["add", "."]);
+    git(&sandbox.repo, &["commit", "-q", "-m", "head"]);
+    let diff = outside(&["code", "diff", "HEAD~1", "--root", root, "--format", "json"]);
+    assert_eq!(diff["files"][0]["path"], "app/extra.py");
+    assert_eq!(diff["files"][0]["symbols"][0]["change"], "added");
+}
+
+#[test]
+fn code_failures_map_to_exit_codes() {
+    let sandbox = Sandbox::new("exit-codes");
+    let code = |args: &[&str]| sandbox.gmem(&sandbox.repo, args).status.code();
+    assert_eq!(code(&["code", "find", "load_config"]), Some(0));
+    assert_eq!(code(&["code", "diff", "no-such-revision"]), Some(1));
+    assert_eq!(code(&["code", "outline", "app/missing.py"]), Some(1));
+}
+
+#[test]
+fn concurrent_refreshes_agree_and_index_each_file_once() {
+    const PROCESSES: usize = 8;
+    let sandbox = Sandbox::new("concurrent");
+    let run_all = |args: &[&str]| -> Vec<Output> {
+        std::thread::scope(|scope| {
+            let handles = (0..PROCESSES)
+                .map(|_| scope.spawn(|| sandbox.gmem(&sandbox.repo, args)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("gmem thread finishes"))
+                .collect()
+        })
+    };
+    let succeeded = |outputs: Vec<Output>| -> Vec<String> {
+        outputs
+            .into_iter()
+            .map(|output| {
+                assert!(
+                    output.status.success(),
+                    "concurrent gmem failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).expect("stdout is UTF-8")
+            })
+            .collect()
+    };
+    let indexed_total = |outputs: Vec<String>| -> u64 {
+        outputs
+            .iter()
+            .map(|stdout| {
+                serde_json::from_str::<serde_json::Value>(stdout).expect("stdout is JSON")
+                    ["indexed"]
+                    .as_u64()
+                    .expect("indexed is a number")
+            })
+            .sum()
+    };
+
+    let finds = succeeded(run_all(&["code", "find", "load_config"]));
+    assert!(finds.iter().all(|found| found == &finds[0]), "{finds:?}");
+    assert_eq!(
+        finds[0],
+        "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+    );
+
+    let service = sandbox.repo.join("app/service.py");
+    for round in 1..=3 {
+        let mut source = fs::read_to_string(&service).expect("service is readable");
+        source.insert(0, '\n');
+        fs::write(&service, source).expect("service is edited");
+        let report = succeeded(run_all(&["code", "index", "--format", "json"]));
+        assert_eq!(indexed_total(report), 1, "round {round}");
+        let finds = succeeded(run_all(&["code", "find", "load_config"]));
+        let line = 9 + round;
+        let expected = format!(
+            "app/service.py:{line}-{}\tfunction load_config\tdef load_config(path):\n",
+            line + 1
+        );
+        assert!(finds.iter().all(|found| found == &expected), "{finds:?}");
+        let outlines = succeeded(run_all(&["code", "outline", "app/service.py"]));
+        assert!(
+            outlines.iter().all(|outline| outline == &outlines[0]),
+            "{outlines:?}"
+        );
+        assert!(outlines[0].contains(&format!("{line}-{}\tfunction load_config", line + 1)));
+    }
+}
+
+fn index_file(sandbox: &Sandbox) -> PathBuf {
+    fs::read_dir(&sandbox.home)
+        .expect("home is readable")
+        .map(|entry| entry.expect("home entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("code-v") && name.ends_with(".sqlite"))
+        })
+        .expect("code index exists")
+}
+
+#[test]
+fn opening_an_index_outside_wal_mode_keeps_its_rows() {
+    let sandbox = Sandbox::new("journal-mode");
+    sandbox.run(&["code", "find", "load_config"]);
+    let database = index_file(&sandbox);
+    let connection = rusqlite::Connection::open(&database).expect("index opens");
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("journal mode is set");
+    assert_eq!(mode, "delete");
+    connection
+        .execute("INSERT INTO checkouts (root) VALUES ('/marker')", [])
+        .expect("marker row is inserted");
+    drop(connection);
+
+    sandbox.run(&["code", "find", "load_config"]);
+    let connection = rusqlite::Connection::open(&database).expect("index reopens");
+    let markers: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM checkouts WHERE root = '/marker'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("markers are counted");
+    assert_eq!(markers, 1);
+}
+
+#[test]
+fn concurrent_processes_recover_from_a_corrupt_index() {
+    let sandbox = Sandbox::new("corrupt");
+    sandbox.run(&["code", "find", "load_config"]);
+    let database = index_file(&sandbox);
+    for round in 0..8 {
+        for suffix in ["-wal", "-shm"] {
+            let mut file = database.as_os_str().to_owned();
+            file.push(suffix);
+            let _ = fs::remove_file(file);
+        }
+        fs::write(&database, vec![b'x'; 4096]).expect("index is corrupted");
+        let outputs = std::thread::scope(|scope| {
+            (0..8)
+                .map(|_| {
+                    scope.spawn(|| sandbox.gmem(&sandbox.repo, &["code", "find", "load_config"]))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|handle| handle.join().expect("gmem thread finishes"))
+                .collect::<Vec<_>>()
+        });
+        for output in outputs {
+            assert!(
+                output.status.success(),
+                "round {round}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_recorded_and_leaves_the_index_current() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("unreadable");
+    let secret = sandbox.repo.join("app/secret.py");
+    fs::write(&secret, "def hidden():\n    pass\n").expect("file is written");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("file is locked");
+    if fs::read(&secret).is_ok() {
+        return;
+    }
+    let first = sandbox.run(&["code", "index", "--format", "json"]);
+    assert!(first.contains("secret.py"), "{first}");
+    let second: serde_json::Value =
+        serde_json::from_str(&sandbox.run(&["code", "index", "--format", "json"]))
+            .expect("stdout is JSON");
+    assert_eq!(second["indexed"], 0);
+    assert_eq!(second["failed"], serde_json::json!([]));
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("file is unlocked");
+    let third: serde_json::Value =
+        serde_json::from_str(&sandbox.run(&["code", "index", "--format", "json"]))
+            .expect("stdout is JSON");
+    assert_eq!(third["indexed"], 1);
+    assert_eq!(
+        sandbox.run(&["code", "find", "hidden"]),
+        "app/secret.py:1-2\tfunction hidden\tdef hidden():\n"
+    );
+}

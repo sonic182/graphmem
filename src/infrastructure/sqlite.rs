@@ -90,11 +90,11 @@ impl Database {
         // `remember` embeds inside its transaction, so a concurrent writer can
         // briefly find the database locked; wait instead of failing immediately.
         connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;",
         )?;
-        super::migrations::run(&mut connection)?;
+        super::migrations::run(&mut connection, &path)?;
         Ok(Self { connection, path })
     }
 

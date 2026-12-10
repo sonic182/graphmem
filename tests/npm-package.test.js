@@ -43,12 +43,12 @@ async function withFakeGmem(run) {
 
 test("global launcher reuses a working gmem from PATH and forwards arguments", { skip: process.platform === "win32" }, async () => {
   await withFakeGmem(async ({ dir, log }) => {
-    const result = spawnSync(process.execPath, [launcher, "mcp", "--flag"], {
+    const result = spawnSync(process.execPath, [launcher, "search", "--flag"], {
       encoding: "utf8",
       env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(await readFile(log, "utf8"), "mcp --flag\n");
+    assert.equal(await readFile(log, "utf8"), "search --flag\n");
     assert.equal(result.stdout, "");
   });
 });
@@ -71,18 +71,18 @@ test("launcher ignores its own npm symlink instead of recursively invoking itsel
 
 test("graphmem command reuses a working gmem from PATH without downloading", { skip: process.platform === "win32" }, async () => {
   await withFakeGmem(async ({ dir, log }) => {
-    const result = spawnSync(process.execPath, [graphmem, "mcp", "--flag"], {
+    const result = spawnSync(process.execPath, [graphmem, "search", "--flag"], {
       encoding: "utf8",
       env: { ...process.env, PATH: `${dir}${path.delimiter}${process.env.PATH}` },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(await readFile(log, "utf8"), "mcp --flag\n");
+    assert.equal(await readFile(log, "utf8"), "search --flag\n");
     assert.equal(result.stdout, "");
     assert.equal(result.stderr, "");
   });
 });
 
-test("graphmem command downloads the binary on first run and keeps stdout for the server", { skip: process.platform === "win32" }, async () => {
+test("graphmem command downloads the binary on first run and keeps stdout for the command", { skip: process.platform === "win32" }, async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "graphmem-npm-first-run-test-"));
   try {
     const directory = path.join(dir, "package");
@@ -115,15 +115,6 @@ test("graphmem command downloads the binary on first run and keeps stdout for th
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test("server.json versions and name match package.json", async () => {
-  const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-  const server = JSON.parse(await readFile(path.join(root, "server.json"), "utf8"));
-  assert.equal(server.name, pkg.mcpName);
-  assert.equal(server.version, pkg.version);
-  assert.equal(server.packages[0].identifier, pkg.name);
-  assert.equal(server.packages[0].version, pkg.version);
 });
 
 test("npm installer skips release downloads when a working gmem is on PATH", { skip: process.platform === "win32" }, async () => {
@@ -216,13 +207,13 @@ test("multiple npm installations do not recursively probe each other", { skip: p
     };
     for (const entry of ["scripts/gmem.js", "scripts/npm-install.js"]) {
       await writeFile(counter, "");
-      const result = spawnSync(process.execPath, [path.join(first, entry), ...(entry.endsWith("gmem.js") ? ["mcp", "--flag"] : [])], {
+      const result = spawnSync(process.execPath, [path.join(first, entry), ...(entry.endsWith("gmem.js") ? ["search", "--flag"] : [])], {
         encoding: "utf8", env, timeout: 10000,
       });
       assert.equal(result.status, 0, result.stderr);
       assert.equal((await readFile(counter, "utf8")).trim().split("\n").length, 2);
     }
-    assert.equal(await readFile(log, "utf8"), "mcp --flag\n");
+    assert.equal(await readFile(log, "utf8"), "search --flag\n");
   });
 });
 

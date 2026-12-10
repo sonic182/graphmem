@@ -74,6 +74,15 @@ export function resolveBinary() {
     ?? usable(path.join(packageRoot, "vendor", target, executable), version);
 }
 
+// "gmem" only when a shell would run exactly this executable by name, else its absolute path.
+export function commandFor(candidate) {
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)) {
+    const found = path.resolve(dir, executable);
+    if (existsSync(found)) return found === path.resolve(candidate) ? "gmem" : candidate;
+  }
+  return candidate;
+}
+
 async function download(url, signal) {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(`GitHub Release download failed (${response.status}): ${url}`);

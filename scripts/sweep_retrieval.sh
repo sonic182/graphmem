@@ -3,9 +3,9 @@
 #
 # Drives scripts/eval_retrieval.py once, passing one --retrieval per config in
 # the cartesian product of the value lists passed on the command line. The
-# harness ingests and embeds each dataset/graph once and starts one `gmem mcp`
-# per config over that store with GRAPHMEM_RETRIEVAL_* set, which gmem
-# resolves as env > flag > file > default.
+# harness ingests and embeds each dataset/graph once and runs the `gmem search`
+# calls of each config over that store with GRAPHMEM_RETRIEVAL_* set, which
+# gmem resolves as env > flag > file > default.
 #
 # Each value list defaults to the built-in default, so with no arguments this
 # runs exactly the baseline config once.
@@ -39,7 +39,7 @@ top_k_vals=(20)
 anchor_vals=(0.2)
 
 usage() {
-    sed -n '2,19p' "${BASH_SOURCE[0]}" | cut -c3-
+    sed -n '2,18p' "${BASH_SOURCE[0]}" | cut -c3-
     exit "${1:-0}"
 }
 

@@ -1,12 +1,12 @@
 # Editor plugins
 
-Plugins add Graphmem's memory and code-navigation skills, session guidance, and
-MCP registration.
+Plugins add Graphmem's memory and code-navigation skills, and session guidance. Agents run the
+`gmem` CLI from the shell; the guidance text lives once in `plugin/guidance.js`. The commands in it assume a POSIX shell (Git Bash on Windows).
 
 Claude Code and Codex need [`gmem` installed](../README.md#install) and
 Node.js on `PATH`. Pi and OpenCode can also use a package-local binary.
 Installing the npm package or loading a plugin does not download a binary.
-Only the `graphmem` command (for example `npx -y @sonic182/graphmem mcp`)
+Only the `graphmem` command (for example `npx -y @sonic182/graphmem version`)
 downloads it, on its first run.
 
 ## Claude Code
@@ -19,11 +19,10 @@ claude plugin install graphmem@graphmem
 Alternatively, inside Claude Code, open `/plugins`, go to the marketplace menu,
 and add `sonic182/graphmem`. Then select `graphmem` in the plugin list and install it.
 
-Check `/mcp` for the `gmem` server. If missing:
-
-```sh
-claude mcp add gmem -- gmem mcp
-```
+Check that `gmem version` runs in your shell. The session hook injects guidance
+only when it does, and the `GRAPHMEM: memory guidance active` line confirms it.
+Without a working `gmem`, session start shows one `gmem not found` line and
+injects nothing; subagents get nothing either.
 
 To keep Graphmem as your only memory store, add this to your shell profile:
 
@@ -55,11 +54,8 @@ codex plugin add graphmem@graphmem
 ```
 
 Review and trust the Graphmem hooks in `/hooks`, then start a new thread.
-Check `/mcp` for `gmem`; if missing:
-
-```sh
-codex mcp add gmem -- gmem mcp
-```
+Check that `gmem version` runs in your shell; the hooks inject guidance only
+when it does.
 
 <details>
 <summary>Install from a local checkout</summary>
@@ -80,10 +76,7 @@ opencode plugin @sonic182/graphmem --global
 
 If no binary is available, run the absolute installer command printed by the
 plugin, then restart OpenCode. The command uses Node.js 18+; `bun` also works.
-Check connectivity with `opencode mcp list`.
-
-Existing user-defined `gmem` entries, including disabled entries, are preserved.
-Guidance is added only when the server is connected.
+Guidance is added only when a working `gmem` binary resolves.
 
 <details>
 <summary>Install from GitHub or a local checkout</summary>
@@ -108,8 +101,6 @@ Restart OpenCode after plugin changes.
 
 ## pi
 
-Pi 1.x includes native MCP support.
-
 ```sh
 pi install npm:@sonic182/graphmem
 ```
@@ -125,27 +116,19 @@ To retry setup or choose an executable:
 /graphmem-setup /absolute/path/to/gmem
 ```
 
-Check connectivity with `/mcp`. Registration is session-only:
-`pi mcp list` does not load extensions and cannot see it. Existing user/project
-MCP entries, including disabled entries, are preserved.
+Guidance is added once setup finds a working binary. If the binary is not on
+`PATH` (a downloaded or `/graphmem-setup <path>` executable), the guidance tells
+agents to run it by its absolute path.
 
 After updates, restart Pi or run `/reload`. Approve the new version's binary
 download or keep using your native executable. Uninstall with
 `pi remove npm:@sonic182/graphmem`.
 
 <details>
-<summary>Headless setup and manual registration</summary>
+<summary>Headless setup</summary>
 
 Headless modes print an absolute installer command instead of prompting.
-Run it and restart Pi.
-
-For persistent registration, install `gmem` and run:
-
-```sh
-pi mcp add gmem -- /absolute/path/to/gmem mcp
-```
-
-Add `--local` for project configuration. To install the package from a checkout,
-run `pi install ./`.
+Run it and restart Pi. To install the package from a checkout, run
+`pi install ./`.
 
 </details>

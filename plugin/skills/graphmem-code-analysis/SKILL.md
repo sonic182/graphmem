@@ -1,15 +1,15 @@
 ---
 name: graphmem-code-analysis
-description: Locates definitions, declared imports, file structure, and the symbols changed between Git revisions with the Graphmem (gmem) find_symbol, code_outline, code_imports, and code_diff MCP tools, instead of grepping or reading whole files. Use when finding where a function, class, module, component, SQL object, or CSS selector is defined, listing imports declared by a file, outlining a file before reading or editing it, following a stack trace to its source, reviewing a branch, PR, or commit, addressing PR review comments, refactoring, or renaming code, reading code in another Git checkout, when a plan needs exact path:line citations, and whenever these tools are listed. Covers when to fall back to rg or ast-grep for call sites and references, which these tools do not index.
-compatibility: Requires the Graphmem (gmem) MCP server with its code tools enabled (built with the code feature, and not turned off by `[code] enabled = false` or GRAPHMEM_CODE=off)
+description: Locates definitions, declared imports, file structure, and the symbols changed between Git revisions with the Graphmem (gmem) `gmem code find`, `outline`, `imports`, and `diff` commands, instead of grepping or reading whole files. Use when finding where a function, class, module, component, SQL object, or CSS selector is defined, listing imports declared by a file, outlining a file before reading or editing it, following a stack trace to its source, reviewing a branch, PR, or commit, addressing PR review comments, refactoring, or renaming code, reading code in another Git checkout (`--root <dir>`), and when a plan needs exact path:line citations. Covers when to fall back to rg or ast-grep for call sites and references, which these tools do not index.
+compatibility: Requires the gmem binary on PATH with code tools enabled (built with the code feature, and not turned off by `[code] enabled = false` or GRAPHMEM_CODE=off)
 ---
 
 # Code analysis with Graphmem
 
-`find_symbol` and `code_outline` read a syntax index of the Git checkout. Both
-refresh it themselves before answering, re-reading only files whose size or
+`gmem code find` and `gmem code outline` read a syntax index of the Git checkout (the
+current directory). Both refresh it themselves before answering, re-reading only files whose size or
 modification time changed, so there is no index step to run first.
-`code_imports` lists the imports declared in one file. `code_diff` outlines
+`gmem code imports` lists the imports declared in one file. `gmem code diff` outlines
 both versions of each file changed between two revisions, without the index,
 and lists the symbols added, removed, or modified. These tools expose
 definitions and declared imports only: they do not resolve imports to files or
@@ -17,27 +17,27 @@ show call sites, references, types, or arbitrary text.
 
 ## Default workflow
 
-1. You have a name → `find_symbol`. You have a file → `code_outline`.
-2. Read only the returned `start_line`..`end_line` range, not the whole file.
+1. You have a name → `gmem code find <name>`. You have a file → `gmem code outline <file>`.
+2. Read only the returned `start-end` line range, not the whole file.
 3. For who calls or references it, use `rg -w <name>` or `ast-grep`. The gmem
    tools do not see usages, so never conclude "unused" from them.
-4. When the tools are not listed, or the file's language is not supported (see
-   the tool description), use `rg`/`ast-grep` from the start.
+4. When `gmem code` is unavailable, or the file's language is not supported (see
+   `gmem code --help`), use `rg`/`ast-grep` from the start.
 
 ## By task
 
 | Task | First step | Then |
 | --- | --- | --- |
-| Where is X defined? | `find_symbol` X | read that range |
-| Which imports does a file declare? | MCP `code_imports` or `gmem code imports <FILE>` | inspect the import names and source ranges; this does not resolve them to files |
-| Understand or edit a large file | `code_outline` path with `depth: 0` or `1` | raise `depth` only where needed, then read only the symbols involved |
-| Stack trace or error names a function | `find_symbol` with `kind: "function"` or `"method"` | read the frame's range |
-| Review a branch, PR, or commit | `code_diff` with `base` (and `head`) | read only the changed symbols' ranges; `rg`/`ast-grep` for callers of what changed |
-| Rename, or impact of a signature change | `find_symbol` for the definition | `rg -w`/`ast-grep` for every reference |
-| Plan that cites locations | `code_outline` the files involved | cite `path:start_line` from the result |
-| Code in another checkout | either tool with `root` set to an absolute path inside it | same as above |
+| Where is X defined? | `gmem code find X` | read that range |
+| Which imports does a file declare? | `gmem code imports <FILE>` | inspect the import names and source ranges; this does not resolve them to files |
+| Understand or edit a large file | `gmem code outline <file> --depth 0` or `1` | raise `depth` only where needed, then read only the symbols involved |
+| Stack trace or error names a function | `gmem code find <name> --kind function` (or `method`) | read the frame's range |
+| Review a branch, PR, or commit | `gmem code diff <base> [head]` | read only the changed symbols' ranges; `rg`/`ast-grep` for callers of what changed |
+| Rename, or impact of a signature change | `gmem code find` for the definition | `rg -w`/`ast-grep` for every reference |
+| Plan that cites locations | `gmem code outline` the files involved | cite `path:start` from the result |
+| Code in another checkout | add `--root <dir>` (the checkout or any directory inside it), or run from inside it | same as above |
 
-## Querying find_symbol
+## Querying `gmem code find`
 
 Matching ignores case and ranks in this order:
 
@@ -47,21 +47,34 @@ Matching ignores case and ranks in this order:
 2. Name ending in `.query`: `ConsentLive` finds `MyAppWeb.ConsentLive`,
    `users` finds `public.users`, and `btn-primary` finds the CSS rule named
    `.btn, .btn-primary`. An import ending in `/query` ranks here too: with
-   `kind: "import"`, `queue` finds `std/queue` and `http` finds `net/http`.
+   `--kind import`, `queue` finds `std/queue` and `http` finds `net/http`.
 3. Prefix: `fetch_` finds `fetch_user`.
 
-Narrow a common name with `kind`. Raise `limit` (up to 100) when the result
+Narrow a common name with `--kind`. Raise `--limit` (up to 100) when the result
 ends with an `<n> of <total> matches` line. Read
 [references/symbol-kinds.md](references/symbol-kinds.md) when you need a
-`kind` value for a language, or when a language's names or kinds do not look
+`--kind` value for a language, or when a language's names or kinds do not look
 the way you expected.
+
+## Output and paging
+
+Output is plain text by default. Add `--format json` (a global flag) when you
+parse it: `find` prints `{"hits": [{"path", "language", "freshness", "parent",
+"symbol"}], "total", "truncated"}`; `outline` and `imports` print `{"path",
+"language", "coverage", "symbols": [{"depth", "name", "kind", "start", "end",
+"signature", ...}], "total", "next_offset"}`; `diff` prints `{"base", "head",
+"files": [{"path", "status", "coverage", "symbols": [{"change", "symbol"}]}],
+"skipped", "total"}`. Page a long `outline` or `imports` with `--limit <n>` and
+`--offset <n>`; text mode ends with `next_offset <n> of <total>` while more
+remain. `find` and `diff` take `--limit`. Failures (an unknown revision, a
+missing file) exit with 1 and a message on stderr.
 
 ## Gotchas
 
-- Results are plain text, one line per match or symbol:
+- Text results are one line per match or symbol:
   `path:start-end<TAB>kind name[<TAB>in parent][<TAB>stale|missing][<TAB>signature]`
-  from `find_symbol`, and `start-end<TAB>kind name[<TAB>signature]` under a
-  `path<TAB>language<TAB>coverage` line from `code_outline`, indented two
+  from `gmem code find`, and `start-end<TAB>kind name[<TAB>signature]` under a
+  `path<TAB>language<TAB>coverage` line from `gmem code outline`, indented two
   spaces per nesting level. The signature is the first source line, shown only
   when it adds parameters, types, or values to the name; a multi-line header
   is cut after its first line.
@@ -73,10 +86,10 @@ the way you expected.
   minified (`.min.js`, `.min.css`), or in an unsupported language. Confirm with
   `rg` before saying it does not exist.
 - Imports, HEEx `component`/`slot` usages, and EEx `expression`s are left out
-  unless `kind` asks for them (`"import"`, `"component"`, `"slot"`,
-  `"expression"`). Use `find_symbol` with `kind: "import"` to locate matching
-  import declarations across the checkout, or `code_imports` to list every
-  import declared by one file. Imports are syntax only: neither tool resolves
+  unless `--kind` asks for them (`import`, `component`, `slot`,
+  `expression`). Use `gmem code find --kind import` to locate matching
+  import declarations across the checkout, or `gmem code imports` to list every
+  import declared by one file. Imports are syntax only: neither command resolves
   an imported name to a file or dependency. Only import forms the parser
   recognises are listed, even when `coverage` is `complete`; loading through
   other APIs is not: `rg` for those when absence matters.
@@ -85,11 +98,8 @@ the way you expected.
   `@extend %placeholder`. Fall back to reading or `rg` for the gap.
 - A `stale` or `missing` column on a match means the file changed between the
   refresh and the read. Call again rather than trusting the line numbers.
-- `code_outline` returns at most 500 symbols per call. Continue from the
-  offset on the `next_offset <n> of <total>` line while it is present. With
-  `depth`, both count only the symbols within that depth, and a page can start
-  below a parent listed on an earlier page.
-- `code_diff` compares the merge base of `base` and `head`, as a PR does, and
+- Use `--depth` to keep the outline of a large file small. In JSON, use a symbol's `depth` rather than `parent` once `--depth`, `--offset` or `--limit` is set.
+- `gmem code diff` compares the merge base of `base` and `head`, as a PR does, and
   answers in plain text: one `path<TAB>status` line per file, then
   `  <+|-|~> start-end<TAB>kind name[<TAB>signature]` per symbol. It is
   structural: a renamed symbol shows as removed plus added, and an edit inside
@@ -107,4 +117,4 @@ the way you expected.
 
 Do not store symbol locations or outlines with `remember`: they are derivable
 from the code and go stale. Decisions, conventions, and failure causes about
-the code are durable; store those following the `graphmem-mcp-for-dev` skill.
+the code are durable; store those following the `graphmem-for-dev` skill.

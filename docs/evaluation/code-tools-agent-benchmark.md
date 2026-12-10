@@ -1,5 +1,7 @@
 # Code-tool agent benchmark: gmem vs a plain agent
 
+> Historical: measured when `gmem` was an MCP server. The tools `find_symbol`, `code_outline`, `code_imports` and `code_diff` are now `gmem code find`, `outline`, `imports` and `diff`; the numbers below were not re-measured on the CLI. `eval/` now runs the CLI tools, and its `gmem-guided` prompt no longer carries the recall/remember paragraphs the measured runs had, so new runs are not directly comparable with these.
+
 Does a coding agent reach the same answer using less context when gmem's
 code tools are available? The harness is in [`eval/`](../../eval/README.md).
 Raw attempts and generated summaries are in `eval/results/`; the generated

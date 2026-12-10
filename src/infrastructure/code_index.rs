@@ -2,12 +2,17 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use super::sqlite::{Database, Result, StorageError};
+use super::{
+    file_lock::FileLock,
+    sqlite::{Database, Result, StorageError},
+};
 use crate::domain::{CodeSymbol, Coverage, SourcePoint};
 
 /// Bump when the schema or the extracted symbols change; a mismatch rebuilds
 /// the index from scratch, since it can always be regenerated from source.
 const INDEX_VERSION: i64 = 17;
+
+const LOCK_NOTICE: &str = "waiting for another gmem process to update the code index";
 
 const USAGE_KINDS: &str = "'import', 'component', 'slot', 'expression'";
 
@@ -96,6 +101,7 @@ pub struct SymbolMatch {
 
 pub struct CodeIndex {
     connection: Connection,
+    lock_path: PathBuf,
 }
 
 impl CodeIndex {
@@ -112,55 +118,96 @@ impl CodeIndex {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match Self::connect(path) {
-            Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                if matches!(
-                    error.code,
-                    ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt
-                ) =>
-            {
-                for suffix in ["", "-wal", "-shm"] {
-                    let mut file = path.as_os_str().to_owned();
-                    file.push(suffix);
-                    match std::fs::remove_file(&file) {
-                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                            return Err(error.into());
+        match Self::connect(path, None) {
+            Err(StorageError::Sqlite(_)) => {
+                let lock = FileLock::exclusive(&lock_path(path), LOCK_NOTICE)?;
+                match Self::connect(path, Some(&lock)) {
+                    Err(error) if is_corrupt(&error) => {
+                        for suffix in ["", "-wal", "-shm"] {
+                            let mut file = path.as_os_str().to_owned();
+                            file.push(suffix);
+                            remove_when_closed(Path::new(&file))?;
                         }
-                        _ => {}
+                        Self::connect(path, Some(&lock))
                     }
+                    result => result,
                 }
-                Self::connect(path)
             }
             result => result,
         }
     }
 
-    fn connect(path: &Path) -> Result<Self> {
+    /// `held` is the lock when the caller already has it, so setup does not
+    /// wait on itself.
+    fn connect(path: &Path, held: Option<&FileLock>) -> Result<Self> {
         let connection = Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version != INDEX_VERSION {
-            connection.execute_batch(&format!(
-                "BEGIN; {SCHEMA} PRAGMA user_version = {INDEX_VERSION}; COMMIT;"
-            ))?;
+        connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        let index = Self {
+            connection,
+            lock_path: lock_path(path),
+        };
+        if !index.is_ready()? {
+            let _lock = match held {
+                Some(_) => None,
+                None => Some(index.lock()?),
+            };
+            if !index.is_ready()? {
+                // The mode stays unchanged where WAL is unavailable; only the
+                // schema version decides whether the index is rebuilt.
+                index
+                    .connection
+                    .execute_batch("PRAGMA journal_mode = WAL;")?;
+                if index.version()? != INDEX_VERSION {
+                    index.connection.execute_batch(&format!(
+                        "BEGIN; {SCHEMA} PRAGMA user_version = {INDEX_VERSION}; COMMIT;"
+                    ))?;
+                }
+            }
         }
-        Ok(Self { connection })
+        Ok(index)
+    }
+
+    fn version(&self) -> Result<i64> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Whether the database is in WAL mode with the current schema. Changing
+    /// either needs the lock; checking does not.
+    fn is_ready(&self) -> Result<bool> {
+        let mode: String = self
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        Ok(mode.eq_ignore_ascii_case("wal") && self.version()? == INDEX_VERSION)
+    }
+
+    /// Waits for the exclusive lock that serializes index writers across
+    /// processes. Readers skip it, except on filesystems where WAL cannot be
+    /// enabled.
+    pub fn lock(&self) -> Result<FileLock> {
+        Ok(FileLock::exclusive(&self.lock_path, LOCK_NOTICE)?)
     }
 
     pub fn ensure_checkout(&self, root: &str) -> Result<i64> {
+        let find = |connection: &Connection| {
+            connection
+                .query_row("SELECT id FROM checkouts WHERE root = ?1", [root], |row| {
+                    row.get(0)
+                })
+                .optional()
+        };
+        if let Some(id) = find(&self.connection)? {
+            return Ok(id);
+        }
         self.connection.execute(
             "INSERT INTO checkouts (root) VALUES (?1) ON CONFLICT (root) DO NOTHING",
             [root],
         )?;
-        Ok(self.connection.query_row(
-            "SELECT id FROM checkouts WHERE root = ?1",
-            [root],
-            |row| row.get(0),
-        )?)
+        find(&self.connection)?.ok_or(StorageError::Invalid {
+            field: "checkout",
+            message: "checkout row missing after insert",
+        })
     }
 
     pub fn files(&self, checkout: i64) -> Result<Vec<IndexedFile>> {
@@ -362,4 +409,35 @@ fn symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSymbol> {
         end: position(5, 6)?,
         signature: row.get(7)?,
     })
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn is_corrupt(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+/// Deletes `path`, waiting briefly while another process still holds it open,
+/// which Windows refuses to delete.
+fn remove_when_closed(path: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if attempts >= 50 => return Err(error),
+            Err(_) => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(()) => return Ok(()),
+        }
+    }
 }

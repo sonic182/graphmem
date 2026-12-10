@@ -3,9 +3,10 @@
 A minimal, reproducible benchmark that asks one question:
 
 > When a coding agent has the gmem code tools (`find_symbol`, `code_outline`,
-> `code_imports`, `code_diff`) available **in addition to** `rg`, `sed`, `git`
-> and the rest of its shell workflow, does it reach the same answer using less
-> context, fewer tool calls and fewer source lines read?
+> `code_imports`, `code_diff`, which run `gmem code find|outline|imports|diff`)
+> available **in addition to** `rg`, `sed`, `git` and the rest of its shell
+> workflow, does it reach the same answer using less context, fewer tool calls
+> and fewer source lines read?
 
 The control agent is not handicapped: both variants share the same shell and
 file tools. gmem is purely additive, so the comparison measures the real value
@@ -16,14 +17,25 @@ of the tools, not the effect of taking tools away.
 | variant | tools | prompt |
 |---|---|---|
 | `control` | `shell`, `read_file` | shared system prompt |
-| `gmem` | `shell`, `read_file`, `find_symbol`, `code_outline`, `code_imports`, `code_diff` (gmem MCP, memory tools filtered out) | shared system prompt |
+| `gmem` | `shell`, `read_file`, `find_symbol`, `code_outline`, `code_imports`, `code_diff` (each runs `gmem code ...` in the checkout) | shared system prompt |
 | `gmem-guided` | `gmem` tools plus a `skill` loader | shared system prompt **plus** the shipped plugin guidance, and the skills available on demand |
 
-`gmem-guided` mirrors what the Graphmem plugin actually does at session
-start: it injects the guidance text (`prompts/guidance.txt`, copied verbatim
-from the Pi extension) and exposes `plugin/skills/*` through a `skill` tool so
-the agent can pull `graphmem-code-analysis` or `graphmem-mcp-for-dev` when it
-wants them. `gmem` with no guidance answers a different question: does the tool
+The `gmem` tools keep the names and arguments of the removed MCP tools but run
+the CLI (`gmem code <command>` with the checkout as working directory,
+`GRAPHMEM_HOME` and `GRAPHMEM_CODE_MAX_FILES` set), and return its text
+output, which is the text the MCP tools returned. Defaults match the old tools
+(`limit` 200, 20 for `find_symbol`, 200 changed files for `code_diff`); a bad
+argument or a non-zero exit is a tool error. The harness exposes the tools by
+name rather than letting the agent type `gmem` in the shell; the control's
+shell is unchanged, so keep `gmem` off its `PATH` for a faithful control.
+
+`gmem-guided` mirrors what the Graphmem plugin does at session start: it
+injects the guidance text (`prompts/guidance.txt`, the code-navigation part of
+`plugin/guidance.js` with the commands renamed to the harness's tools; the
+recall/remember paragraphs are left out because the agent has no memory
+tools) and exposes `plugin/skills/*` through a `skill` tool so the agent can
+pull `graphmem-code-analysis` or `graphmem-for-dev` when it wants them. The
+skills describe the `gmem code` commands, which the tools wrap. `gmem` with no guidance answers a different question: does the tool
 pay for itself when the agent is never told about it?
 
 All variants use the same model, temperature, checkout and limits, and each
@@ -34,7 +46,7 @@ run starts from a fresh `Agent` so no context carries over.
 ```
 eval/
 ├── harness.py          # entrypoint: runs the matrix, writes runs.jsonl + summary.md
-├── tools.py            # shell + read_file with per-run metrics and output truncation
+├── tools.py            # shell, read_file and the gmem code tools, with per-run metrics and output truncation
 ├── budget.py           # shared pre-call cost reservations and per-run token guards
 ├── limits.json         # baseline +30% default resource ceilings
 ├── retry.py            # bounded LiteLLM/native throttling backoff
@@ -44,7 +56,8 @@ eval/
 ├── compare.py          # merge per-model runs.jsonl files into one wide table
 ├── tasks.json          # task prompts
 ├── gold.json           # gold answers and the workflow rubric
-├── prompts/system.txt  # system prompt, identical for both variants
+├── prompts/system.txt  # system prompt, identical for every variant
+├── prompts/guidance.txt # plugin guidance prepended for gmem-guided
 ├── setup_corpus.sh     # fetch the pinned OpenClaw checkout and build the gmem index
 ├── pyproject.toml      # runtime/dev dependencies, pytest and Ruff config
 ├── uv.lock             # pinned runtime and local-test dependencies
@@ -79,6 +92,11 @@ uv run harness.py --repo ~/.cache/gmem-eval/openclaw-bench \
 uv run harness.py --repo ~/.cache/gmem-eval/openclaw-bench \
     --gmem ../target/release/gmem --runs 5 --jobs 8 --max-tokens 16384 --temperature 0
 ```
+
+Before the runs fan out, the harness indexes the checkout once with
+`gmem code index` (same `GRAPHMEM_HOME`), so concurrent runs do not each wait
+on a cold index. `gmem code` serializes index refreshes with a file lock, so
+this saves time and does not affect correctness.
 
 Every finished run is appended to the output file immediately, so a crash or a
 kill never loses completed work; `rescore.py` regenerates the summary from the
@@ -177,8 +195,8 @@ uv run compare.py          # reads every results/**/runs.jsonl
 
 Tests run locally only; there is no eval GitHub Actions job. They replay
 provider stream events through the real Strands agent loop and stub only the
-external model/MCP transports. No API key, gmem binary, or corpus download
-is needed. The `uv.lock` file pins runtime and test dependencies.
+external model transport and the `gmem` executable (a script that records its
+arguments). No API key, gmem binary, or corpus download is needed. The `uv.lock` file pins runtime and test dependencies.
 
 ```bash
 cd eval
@@ -189,7 +207,7 @@ uv run --locked --group dev ruff format --check .
 ```
 
 Coverage includes scoring/path regressions, terminal-answer selection,
-usage after token-limit failures, MCP output caps, delivered source-line
+usage after token-limit failures, gmem tool commands and output caps, delivered source-line
 counts, pricing with unknown usage, parallel harness output, bounded backoff
 (recovery, exhaustion, reset, and non-retryable errors), and the
 `rescore.py`/`compare.py` CLIs.
@@ -233,7 +251,7 @@ Recorded per run in `results/runs.jsonl`:
 - `tool_calls`, `tool_calls_by_name` — every tool call, including the four
   gmem tools.
 - `tool_output_chars` — characters delivered to the agent by shell,
-  `read_file`, MCP, and skill tools, measured before its next model turn.
+  `read_file`, gmem, and skill tools, measured before its next model turn.
 - `source_lines_read` — lines returned by `shell` and `read_file`.
 - `score`, `correct`, `details`, `answer`, `error` — `answer` is the terminal
   response, while `assistant_messages` preserves assistant text/tool-use turns
@@ -249,9 +267,9 @@ recorded when results are delivered, rather than reconstructed from possibly
 trimmed final history. File line counts include only retained numbered lines;
 shell output counts exclude exit/truncation metadata.
 
-All delivered tool text, including MCP results, is capped at 50 000 characters
+All delivered tool text, including gmem results, is capped at 50 000 characters
 by the same post-tool hook before the model's next turn. Head/tail truncation
-includes its marker within that budget; multiple MCP text blocks share one
+includes its marker within that budget; multiple text blocks share one
 budget. Non-text content and success/error status are preserved.
 
 ## Notes and limitations
@@ -264,6 +282,11 @@ budget. Non-text content and success/error status are preserved.
   controlled for that policy. `rescore.py` requires preserved assistant turns
   and rejects inputs without them rather than guessing.
 
+- **Stored results are not directly comparable with new runs.** The stored
+  matrices, `gmem-guided` included, used the MCP transport and the older
+  guidance prompt, which still had the recall/remember paragraphs. The CLI
+  tools return the same text, but the guided prompt no longer carries those
+  paragraphs and nothing has been re-run, so treat new runs as a new baseline.
 - `control` and neutral `gmem` share the same system prompt, which does not
   mention gmem. `gmem-guided` additionally receives the shipped plugin guidance
   and the skill loader.

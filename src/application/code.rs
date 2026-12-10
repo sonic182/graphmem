@@ -23,8 +23,13 @@ use crate::{
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const UNREADABLE: &str = "unreadable: ";
 const WRITE_BATCH: usize = 256;
+
+pub const DEFAULT_FIND_LIMIT: usize = 20;
 pub const MAX_FIND_LIMIT: usize = 100;
+/// Page size meaning "everything", for callers that print whole outlines and diffs.
+pub const UNLIMITED: usize = usize::MAX;
 
 pub struct CodeService {
     index: CodeIndex,
@@ -32,8 +37,16 @@ pub struct CodeService {
     index_threads: Option<usize>,
 }
 
-#[derive(Debug, Default)]
+fn serialize_lossy<S: serde::Serializer>(
+    path: &Path,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_str(&path.to_string_lossy())
+}
+
+#[derive(Debug, Default, serde::Serialize)]
 pub struct IndexReport {
+    #[serde(serialize_with = "serialize_lossy")]
     pub root: PathBuf,
     pub indexed: usize,
     pub unchanged: usize,
@@ -45,17 +58,38 @@ pub struct IndexReport {
     pub truncated: bool,
 }
 
+#[derive(serde::Serialize)]
 pub struct FoundSymbols {
     pub hits: Vec<SymbolHit>,
     pub total: usize,
     pub truncated: bool,
 }
 
+#[derive(serde::Serialize)]
 pub struct FileOutline {
     pub path: String,
     pub language: String,
     pub coverage: Coverage,
     pub symbols: Vec<CodeSymbol>,
+}
+
+/// One page of a file's outline or imports. `depth` is the nesting level of each
+/// symbol, since the parent indexes of a page are relative to the whole file.
+#[derive(serde::Serialize)]
+pub struct OutlinePage<'a> {
+    pub path: &'a str,
+    pub language: &'a str,
+    pub coverage: &'a Coverage,
+    pub symbols: Vec<OutlineEntry<'a>>,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(serde::Serialize)]
+pub struct OutlineEntry<'a> {
+    pub depth: usize,
+    #[serde(flatten)]
+    pub symbol: &'a CodeSymbol,
 }
 
 impl FileOutline {
@@ -79,6 +113,49 @@ impl FileOutline {
             .iter()
             .enumerate()
             .filter(move |(index, _)| max.is_none_or(|max| self.depth(*index) <= max))
+    }
+
+    pub fn page(&self, depth: Option<usize>, offset: usize, limit: usize) -> OutlinePage<'_> {
+        let total = self.within_depth(depth).count();
+        let symbols = self
+            .within_depth(depth)
+            .skip(offset)
+            .take(limit)
+            .map(|(index, symbol)| OutlineEntry {
+                depth: self.depth(index),
+                symbol,
+            })
+            .collect();
+        self.page_of(symbols, offset, limit, total)
+    }
+
+    pub fn imports_page(&self, offset: usize, limit: usize) -> OutlinePage<'_> {
+        let total = self.imports().count();
+        let symbols = self
+            .imports()
+            .skip(offset)
+            .take(limit)
+            .map(|symbol| OutlineEntry { depth: 0, symbol })
+            .collect();
+        self.page_of(symbols, offset, limit, total)
+    }
+
+    fn page_of<'a>(
+        &'a self,
+        symbols: Vec<OutlineEntry<'a>>,
+        offset: usize,
+        limit: usize,
+        total: usize,
+    ) -> OutlinePage<'a> {
+        let next_offset = offset.saturating_add(limit);
+        OutlinePage {
+            path: &self.path,
+            language: &self.language,
+            coverage: &self.coverage,
+            symbols,
+            total,
+            next_offset: (next_offset < total).then_some(next_offset),
+        }
     }
 
     pub fn to_text(&self, depth: Option<usize>, offset: usize, limit: usize) -> String {
@@ -202,6 +279,7 @@ fn display_path(path: &str) -> String {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct CodeDiff {
     pub base: String,
     pub head: String,
@@ -271,7 +349,8 @@ impl CodeDiff {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FileStatus {
     Added,
     Deleted,
@@ -290,6 +369,7 @@ impl FileStatus {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct FileDiff {
     pub path: String,
     pub old_path: Option<String>,
@@ -298,6 +378,7 @@ pub struct FileDiff {
     pub symbols: Vec<SymbolChange>,
 }
 
+#[derive(serde::Serialize)]
 pub struct SymbolHit {
     pub path: String,
     pub language: String,
@@ -310,6 +391,22 @@ enum Stat {
     Unchanged,
     Changed(FileStamp),
     Skipped,
+}
+
+struct Scan<'a> {
+    known: HashMap<String, IndexedFile>,
+    kept: HashSet<&'a str>,
+    pending: Vec<(&'a str, FileStamp)>,
+}
+
+impl Scan<'_> {
+    fn is_current(&self) -> bool {
+        self.pending.is_empty()
+            && self
+                .known
+                .keys()
+                .all(|path| self.kept.contains(path.as_str()))
+    }
 }
 
 enum Parsed {
@@ -353,6 +450,81 @@ impl CodeService {
         };
         paths.truncate(self.max_files);
 
+        let mut scan = self.scan(&root, checkout, &paths, &mut report)?;
+        let _lock = if scan.is_current() {
+            None
+        } else {
+            let lock = self.index.lock()?;
+            report = IndexReport {
+                root: root.clone(),
+                truncated: report.truncated,
+                ..IndexReport::default()
+            };
+            scan = self.scan(&root, checkout, &paths, &mut report)?;
+            Some(lock)
+        };
+        let Scan {
+            known,
+            mut kept,
+            pending,
+        } = scan;
+        if !pending.is_empty() {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(self.thread_count())
+                .build()
+                .map_err(|error| code_error(format!("indexing threads: {error}")))?;
+            for (batch, chunk) in pending.chunks(WRITE_BATCH).enumerate() {
+                progress(batch * WRITE_BATCH, pending.len());
+                let parsed = pool.install(|| {
+                    chunk
+                        .par_iter()
+                        .map(|(path, stamp)| parse_file(&root, path, *stamp))
+                        .collect::<Vec<_>>()
+                });
+                let mut rows = Vec::with_capacity(chunk.len());
+                for ((path, stamp), parsed) in chunk.iter().zip(parsed) {
+                    match parsed {
+                        Parsed::Rows(file) => {
+                            if matches!(file.coverage, Coverage::Skipped(_)) {
+                                report.skipped += 1;
+                            } else {
+                                report.indexed += 1;
+                            }
+                            rows.push(file);
+                            kept.insert(path);
+                        }
+                        Parsed::Failed(error) => {
+                            report.failed.push(format!("{path}: {error}"));
+                            rows.push(failed_rows(path, *stamp, &error));
+                            kept.insert(path);
+                        }
+                    }
+                }
+                self.index.replace_files(checkout, &rows)?;
+            }
+        }
+        progress(pending.len(), pending.len());
+        let removed = known
+            .keys()
+            .map(String::as_str)
+            .filter(|path| !kept.contains(path))
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            self.index.remove_files(checkout, &removed)?;
+        }
+        report.removed = removed.len();
+        Ok(report)
+    }
+
+    /// Compares the checkout's files with the index without writing, counting
+    /// what is already current in `report`.
+    fn scan<'a>(
+        &self,
+        root: &Path,
+        checkout: i64,
+        paths: &'a [PathBuf],
+        report: &mut IndexReport,
+    ) -> Result<Scan<'a>> {
         let known = self
             .index
             .files(checkout)?
@@ -361,12 +533,12 @@ impl CodeService {
             .collect::<HashMap<_, _>>();
         let mut kept = HashSet::new();
         let mut pending = Vec::new();
-        for path in &paths {
+        for path in paths {
             let Some(path) = path.to_str() else {
                 report.skipped += 1;
                 continue;
             };
-            match stat(&root, path, known.get(path)) {
+            match stat(root, path, known.get(path)) {
                 Stat::Unchanged => {
                     if known
                         .get(path)
@@ -382,46 +554,11 @@ impl CodeService {
                 Stat::Skipped => report.skipped += 1,
             }
         }
-        if !pending.is_empty() {
-            let pool = ThreadPoolBuilder::new()
-                .num_threads(self.thread_count())
-                .build()
-                .map_err(|error| code_error(format!("indexing threads: {error}")))?;
-            for (batch, chunk) in pending.chunks(WRITE_BATCH).enumerate() {
-                progress(batch * WRITE_BATCH, pending.len());
-                let parsed = pool.install(|| {
-                    chunk
-                        .par_iter()
-                        .map(|(path, stamp)| parse_file(&root, path, *stamp))
-                        .collect::<Vec<_>>()
-                });
-                let mut rows = Vec::with_capacity(chunk.len());
-                for ((path, _), parsed) in chunk.iter().zip(parsed) {
-                    match parsed {
-                        Parsed::Rows(file) => {
-                            if matches!(file.coverage, Coverage::Skipped(_)) {
-                                report.skipped += 1;
-                            } else {
-                                report.indexed += 1;
-                            }
-                            rows.push(file);
-                            kept.insert(path);
-                        }
-                        Parsed::Failed(error) => report.failed.push(format!("{path}: {error}")),
-                    }
-                }
-                self.index.replace_files(checkout, &rows)?;
-            }
-        }
-        progress(pending.len(), pending.len());
-        let removed = known
-            .keys()
-            .map(String::as_str)
-            .filter(|path| !kept.contains(path))
-            .collect::<Vec<_>>();
-        self.index.remove_files(checkout, &removed)?;
-        report.removed = removed.len();
-        Ok(report)
+        Ok(Scan {
+            known,
+            kept,
+            pending,
+        })
     }
 
     /// Outlines one file of the checkout containing `directory`, re-indexing
@@ -433,15 +570,35 @@ impl CodeService {
             return Err(code_error(format!("{path}: unsupported file type")));
         }
         let checkout = self.index.ensure_checkout(&root_key(&root)?)?;
-        let known = self.index.file(checkout, &path)?;
-        match stat(&root, &path, known.as_ref()) {
+        let mut known = self.index.file(checkout, &path)?;
+        let mut state = stat(&root, &path, known.as_ref());
+        let writes = match state {
+            Stat::Unchanged => false,
+            Stat::Changed(_) => true,
+            Stat::Skipped => known.is_some(),
+        };
+        let _lock = if !writes {
+            None
+        } else {
+            let lock = self.index.lock()?;
+            known = self.index.file(checkout, &path)?;
+            state = stat(&root, &path, known.as_ref());
+            Some(lock)
+        };
+        match state {
             Stat::Unchanged => {}
             Stat::Changed(stamp) => match parse_file(&root, &path, stamp) {
                 Parsed::Rows(file) => self.index.replace_files(checkout, &[file])?,
-                Parsed::Failed(error) => return Err(code_error(format!("{path}: {error}"))),
+                Parsed::Failed(error) => {
+                    self.index
+                        .replace_files(checkout, &[failed_rows(&path, stamp, &error)])?;
+                    return Err(code_error(format!("{path}: {error}")));
+                }
             },
             Stat::Skipped => {
-                self.index.remove_files(checkout, &[&path])?;
+                if known.is_some() {
+                    self.index.remove_files(checkout, &[&path])?;
+                }
                 return Err(code_error(format!(
                     "{path}: not indexed (larger than {MAX_FILE_BYTES} bytes, not a regular \
                      file, or outside the checkout)"
@@ -519,12 +676,30 @@ fn stat(root: &Path, path: &str, known: Option<&IndexedFile>) -> Stat {
         return Stat::Skipped;
     }
     let stamp = FileStamp::of(&metadata);
-    if known.is_some_and(|file| file.stamp == stamp) {
-        return Stat::Unchanged;
+    if let Some(file) = known.filter(|file| file.stamp == stamp) {
+        let retry = matches!(&file.coverage, Coverage::Skipped(reason) if reason.starts_with(UNREADABLE))
+            && fs::File::open(root.join(path)).is_ok();
+        if !retry {
+            return Stat::Unchanged;
+        }
     }
     match root.join(path).canonicalize() {
         Ok(real) if real.starts_with(root) => Stat::Changed(stamp),
         _ => Stat::Skipped,
+    }
+}
+
+/// A placeholder row so a file that cannot be read is not retried until it
+/// changes, which keeps the index current and lock-free for readers.
+fn failed_rows(path: &str, stamp: FileStamp, error: &str) -> FileRows {
+    FileRows {
+        path: path.to_owned(),
+        language: CodeLanguage::for_path(Path::new(path))
+            .map_or("unknown", CodeLanguage::name)
+            .to_owned(),
+        stamp,
+        coverage: Coverage::Skipped(format!("{UNREADABLE}{error}")),
+        symbols: Vec::new(),
     }
 }
 

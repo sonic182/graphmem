@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "graphmem",
-      "description": "Recall and store durable engineering knowledge over a local MCP server.",
+      "description": "Recall and store durable engineering knowledge with the local gmem CLI.",
       "source": "./plugin",
       "category": "productivity"
     }

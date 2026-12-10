@@ -17,7 +17,7 @@ pub struct HealthOptions {
     pub idle_days: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TypeHealth {
     pub memory_type: String,
     pub total: usize,
@@ -25,14 +25,14 @@ pub struct TypeHealth {
     pub idle: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StaleMemory {
     pub id: i64,
     pub memory_type: String,
     pub missing: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HealthReport {
     pub idle_days: u32,
     pub memories: usize,

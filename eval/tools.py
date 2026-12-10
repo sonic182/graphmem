@@ -1,13 +1,15 @@
-"""Shell and file-read tools shared by both benchmark variants.
+"""Tools of the benchmark variants: shell and file reads, plus gmem code lookups.
 
-The tools are intentionally small and identical for the control and gmem
-variants. Each tool records what the agent actually ingested (output
+``shell`` and ``read_file`` are intentionally small and identical for every
+variant; the gmem variants add four tools that run ``gmem code`` in the
+checkout. Each tool records what the agent actually ingested (output
 characters and source lines) into a per-run :class:`RunMetrics`, and every
 result is truncated the way a real coding harness truncates tool output.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -18,6 +20,7 @@ from strands.hooks import AfterToolCallEvent, HookProvider, HookRegistry
 
 MAX_CHARS = 50_000
 MAX_LINES = 2_000
+CODE_TIMEOUT_SECONDS = 300  # a first index of a large checkout takes about a minute
 
 
 @dataclass
@@ -49,7 +52,7 @@ def truncate(text: str, max_chars: int = MAX_CHARS) -> str:
 
 
 class ToolOutputHook(HookProvider):
-    """Cap and measure all delivered tool text, including MCP results."""
+    """Cap and measure all delivered tool text."""
 
     def __init__(self, metrics: RunMetrics) -> None:
         self.metrics = metrics
@@ -64,7 +67,7 @@ class ToolOutputHook(HookProvider):
             return
         text = truncate("\n".join(text_blocks))
         # Apply one cap to the entire result, not independently to each
-        # MCP block. Preserve non-text content and result status/identity.
+        # text block. Preserve non-text content and result status/identity.
         event.result["content"] = [
             {"text": text},
             *(part for part in content if "text" not in part),
@@ -151,6 +154,133 @@ def make_tools(repo: Path, metrics: RunMetrics) -> list:
     return [shell, read_file]
 
 
+def code_environment(gmem_home: Path, max_files: int) -> dict[str, str]:
+    return os.environ | {
+        "GRAPHMEM_HOME": str(gmem_home),
+        "GRAPHMEM_CODE_MAX_FILES": str(max_files),
+    }
+
+
+def warm_code_index(gmem: Path, repo: Path, gmem_home: Path, max_files: int) -> None:
+    """Index ``repo`` once, so concurrent runs do not each wait on a cold index."""
+    completed = subprocess.run(
+        [str(gmem), "code", "index", str(repo)],
+        cwd=repo,
+        env=code_environment(gmem_home, max_files),
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=CODE_TIMEOUT_SECONDS,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"gmem code index failed: {completed.stderr.strip()}")
+
+
+def make_gmem_tools(gmem: Path, repo: Path, gmem_home: Path, max_files: int) -> list:
+    """Build the gmem code tools: each one runs `gmem code <command>` in ``repo``.
+
+    Names, arguments and defaults match the former MCP tools, so the agent
+    sees the same interface and, since both print the same text, the same
+    output. Bad arguments and non-zero exits come back as tool errors.
+    """
+    env = code_environment(gmem_home, max_files)
+
+    def run(command: str, options: list[str], *positionals: str) -> str:
+        completed = subprocess.run(
+            [str(gmem), "code", command, *options, "--", *positionals],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=CODE_TIMEOUT_SECONDS,
+        )
+        if completed.returncode != 0:
+            message = completed.stderr.strip() or f"exited {completed.returncode}"
+            raise RuntimeError(message)
+        return completed.stdout.rstrip("\n")
+
+    def page(name: str, value: int | None, default: int, high: int) -> str:
+        value = default if value is None else value
+        if not 1 <= value <= high:
+            raise ValueError(f"{name} must be between 1 and {high}")
+        return str(value)
+
+    @tool
+    def find_symbol(query: str, kind: str | None = None, limit: int | None = None) -> str:
+        """Find definitions by name in the checkout, exact names first.
+
+        Returns one `path:start-end<TAB>kind name[<TAB>in parent][<TAB>signature]`
+        line per match (1-based lines), then `<n> of <total> matches` when
+        limit cut matches off. Matching ignores case and also finds names
+        ending in `.query` and prefixes. Imports and HEEx usages are returned
+        only for kind `import`, `component`, `slot` or `expression`. No
+        matches returns empty text.
+
+        Args:
+            query: Symbol name, name prefix or last name segments, e.g. "fetch_user".
+            kind: Optional kind filter, e.g. "function", "class", "module", "import".
+            limit: Maximum matches, 1 to 100 (default 20).
+        """
+        options = ["--limit", page("limit", limit, 20, 100)]
+        return run("find", [*options, *(["--kind", kind] if kind else [])], query)
+
+    @tool
+    def code_outline(
+        path: str, depth: int | None = None, offset: int | None = None, limit: int | None = None
+    ) -> str:
+        """List the definitions in one source file: modules, classes, functions, imports.
+
+        Returns a `path<TAB>language<TAB>coverage` line, then one
+        `start-end<TAB>kind name[<TAB>signature]` line per symbol, indented two
+        spaces per nesting level, and `next_offset <n> of <total>` when more
+        symbols follow.
+
+        Args:
+            path: File to outline, relative to the repository root.
+            depth: Deepest nesting level: 0 for top-level symbols only. Omit for all.
+            offset: Index of the first symbol to return (default 0).
+            limit: Maximum symbols, 1 to 500 (default 200).
+        """
+        options = ["--offset", str(offset or 0), "--limit", page("limit", limit, 200, 500)]
+        return run("outline", [*options, *([] if depth is None else ["--depth", str(depth)])], path)
+
+    @tool
+    def code_imports(path: str, offset: int | None = None, limit: int | None = None) -> str:
+        """List the imports declared in one source file, without resolving them.
+
+        Returns a `path<TAB>language<TAB>coverage` line, one `start-end<TAB>name`
+        line per import, and `next_offset <n> of <total>` when more follow.
+        Only import forms the parser recognises are listed.
+
+        Args:
+            path: File whose imports are listed, relative to the repository root.
+            offset: Index of the first import to return (default 0).
+            limit: Maximum imports, 1 to 500 (default 200).
+        """
+        options = ["--offset", str(offset or 0), "--limit", page("limit", limit, 200, 500)]
+        return run("imports", options, path)
+
+    @tool
+    def code_diff(base: str, head: str | None = None, limit: int | None = None) -> str:
+        """List the definitions added, removed or modified between two Git revisions.
+
+        `base` is compared through its merge base with `head`, as in a pull
+        request. Returns a `merge base <sha> head <sha>` line, then per changed
+        file a `path<TAB>status` line and one `  <+|-|~> start-end<TAB>kind name`
+        line per symbol. Structural, not semantic: a rename is a removal plus
+        an addition.
+
+        Args:
+            base: Base revision, e.g. "main" or "HEAD~1".
+            head: Head revision (default "HEAD").
+            limit: Maximum changed files, 1 to 1000 (default 200).
+        """
+        return run("diff", ["--limit", page("limit", limit, 200, 1000)], base, head or "HEAD")
+
+    return [find_symbol, code_outline, code_imports, code_diff]
+
+
 def make_skill_tool(skills_dir: Path, metrics: RunMetrics):
     """Build a tool that loads a skill's markdown on demand.
 
@@ -163,7 +293,7 @@ def make_skill_tool(skills_dir: Path, metrics: RunMetrics):
         """Load the full instructions of a Graphmem skill by name.
 
         Available skills are `graphmem-code-analysis` (which gmem code tool to
-        use for a task and how to read its output) and `graphmem-mcp-for-dev`
+        use for a task and how to read its output) and `graphmem-for-dev`
         (the memory contract).
 
         Args:

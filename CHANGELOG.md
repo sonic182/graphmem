@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--format json` on every `gmem` command that prints results, including
+  `gmem code`, so agents can parse the output; warnings stay on stderr.
+- `gmem update`, `gmem relate`, and `gmem stats`; `gmem remember` takes
+  repeatable `--entity kind:name` and `--json -` (a full payload with entities
+  and relations on stdin); `gmem update --json -` reads back what
+  `gmem show --format json` prints.
+- `--type` on `gmem list` and `gmem search`, `--lexical` on `gmem search`,
+  `--scope` on `gmem forget`, and `--root`, `--offset`, and `--limit` on the
+  `gmem code` commands.
+- Exit codes: 2 for an invalid request (including `flush` without `--yes`),
+  3 for a memory or entity that was not found, 1 for any other failure.
+- `GRAPHMEM_SOURCE=agent` logs recall events with source `agent`. Migration 3
+  rebuilds `recall_events` and `recall_results` to allow it, keeping every
+  row. The first open after upgrading rebuilds the recall log, which can take
+  a while on a large log; other `gmem` processes wait for it.
+
+### Changed
+
+- The release workflow accepts SemVer prerelease tags such as `0.19.0-alpha.1`
+  and publishes them as GitHub prereleases.
+- Release builds now use fat LTO, one codegen unit, and stripped symbols, and
+  `tokenizers` is unified on 0.22 (the version candle uses) with only the
+  `onig` feature, which shrinks the binary and the dependency tree.
+- `gmem scopes` now prints `name`, `current`, and `writable` columns, and
+  always lists the current scope and `global`.
+- `gmem list` and `gmem search` now reject a `--limit` outside 1 to 100, as
+  `gmem graph` already did. `gmem remember` now also prints embedding
+  truncation warnings on stderr.
+- Model files are now downloaded by a small built-in client (`ureq` with
+  rustls on `ring`, trusting the operating system's certificate store)
+  instead of `hf-hub`, which drops about 175 crates (including `tokio`,
+  `reqwest`, `hyper`, and `aws-lc-rs`) from the build. The cache layout is
+  unchanged, so existing model caches keep working offline; download locks
+  now live in `<cache_dir>/.locks/`, as in `hf-hub`.
+- `HF_ENDPOINT` and the Hugging Face token are honored: `HF_TOKEN`, then the
+  file at `HF_TOKEN_PATH`, then `$HF_HOME/token`, unless
+  `HF_HUB_DISABLE_IMPLICIT_TOKEN` is set. The token is only sent to the
+  endpoint host, never to a redirect target on another host.
+- Downloads are checked against the advertised size, refuse redirects that
+  downgrade https to http, and refuse responses whose length cannot be
+  verified. `embedding.model` and `embedding.revision` are rejected when they
+  contain `..`, absolute paths, or characters outside letters, digits,
+  `-_.+` and `/`.
+
+- The minimum supported Rust version is now 1.89 (`File::lock`, used for
+  download locks).
+
+- The Claude Code, Codex, OpenCode, and pi plugins now take their session
+  guidance from one module (`plugin/guidance.js`), which the plugin skills
+  match: recall with `gmem search --format json`, store with `gmem remember
+  --entity` or `--json -`, revise with `gmem update`, and code lookups with
+  `gmem code`, with `GRAPHMEM_SOURCE=agent` on recall. The Claude Code and
+  Codex hooks inject guidance only when `gmem version` runs; otherwise session
+  start prints a one-line `gmem not found` note and nothing is injected.
+
+- The retrieval evaluation (`scripts/eval_retrieval.py`, `scripts/sweep_retrieval.sh`)
+  and the code-tool agent benchmark (`eval/`) now drive the `gmem` CLI instead
+  of the removed `gmem mcp`. The lexical retrieval numbers reproduce exactly;
+  embedding-mode searches start a process per question, so they run slower.
+
+### Fixed
+
+- `gmem code diff` and `gmem code outline --depth` are now documented in
+  `docs/cli.md`.
+- pi and OpenCode guidance now names the resolved `gmem` executable by its
+  absolute path when it is not on `PATH` (a downloaded binary or one chosen
+  with `/graphmem-setup <path>`), instead of assuming `gmem`.
+- Several `gmem` processes opening an old store at the same time no longer
+  fail with `UNIQUE constraint failed: schema_migrations.version` or
+  `database is locked`; they now take turns on a lock file
+  (`memory.sqlite.migrate.lock`) next to the database.
+- Several `gmem code` processes refreshing the same code index at once no
+  longer repeat the indexing or fail with `database is locked`; writers take
+  turns on a lock file (`code-v<N>.sqlite.lock`) next to the index and
+  re-check what changed once they hold it. Commands that find the index
+  current do not take the lock. A process waiting more than a second says so
+  on stderr and gives up after ten minutes. Rebuilding a corrupt index also
+  takes the lock, and an index the filesystem cannot switch to WAL is no
+  longer rebuilt on every open. The migration lock waits the same way: it
+  prints a notice after a second and gives up after ten minutes.
+- A model pinned to a full commit hash in `revision` is now recognized as
+  cached instead of logging "downloading model files" on every load.
+
+### Removed
+
+- The MCP server (`gmem mcp`) and its `rmcp`, `schemars`, and `tokio`
+  dependencies. `gmem` is now CLI-only. Recall-log rows written by the MCP
+  server still read as source `mcp`.
+- MCP wiring from the Claude Code, Codex, OpenCode, and pi plugins, the
+  `server.json` MCP Registry entry, and the `mcpName` package field. Plugin
+  guidance and skills now describe the `gmem` CLI, and the
+  `graphmem-mcp-for-dev` skill is renamed `graphmem-for-dev`.
+- The `[runtime]` config table and `GRAPHMEM_TOKIO_WORKER_THREADS`; they only
+  sized the MCP runtime. An existing `[runtime]` table is ignored.
+
 ## [0.18.0] - 2026-12-07
 
 ### Changed

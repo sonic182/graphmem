@@ -1,7 +1,7 @@
 {
   "name": "graphmem",
   "version": "0.18.0",
-  "description": "Durable project memory for coding agents. Recall and store engineering knowledge over a local MCP server.",
+  "description": "Durable project memory for coding agents. Recall and store engineering knowledge with the local gmem CLI.",
   "author": {
     "name": "Graphmem",
     "url": "https://github.com/sonic182"
@@ -9,5 +9,5 @@
   "homepage": "https://github.com/sonic182/graphmem",
   "repository": "https://github.com/sonic182/graphmem",
   "license": "MIT",
-  "keywords": ["memory", "mcp", "knowledge", "development"]
+  "keywords": ["memory", "knowledge", "development"]
 }
