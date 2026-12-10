@@ -608,10 +608,10 @@ fn tui_requires_an_interactive_terminal() {
     fs::remove_dir_all(data_dir).expect("test data directory is removed");
 }
 
-fn git_init(directory: &Path) {
+fn git(directory: &Path, args: &[&str]) {
     assert!(
         Command::new("git")
-            .args(["init", "--quiet"])
+            .args(args)
             .current_dir(directory)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -620,8 +620,13 @@ fn git_init(directory: &Path) {
             .env_remove("GIT_PREFIX")
             .status()
             .unwrap()
-            .success()
+            .success(),
+        "git {args:?} failed"
     );
+}
+
+fn git_init(directory: &Path) {
+    git(directory, &["init", "--quiet"]);
 }
 
 fn has_row(report: &str, row: &[&str]) -> bool {
@@ -683,4 +688,94 @@ fn health_reads_back_the_recall_log_and_flags_missing_paths() {
     assert!(!report.contains("src/real.rs"), "{report}");
 
     fs::remove_dir_all(root).expect("test data directory is removed");
+}
+
+fn remembered_id(output: Output) -> String {
+    stdout(output)
+        .trim()
+        .strip_prefix("remembered: ")
+        .unwrap()
+        .to_owned()
+}
+
+fn scope_of(home: &Path, id: &str) -> String {
+    let database = Database::open(&home.join("memory.sqlite")).unwrap();
+    let scopes = database.list_memory_scopes(id.parse().unwrap()).unwrap();
+    assert_eq!(scopes.len(), 1);
+    scopes[0].name.clone()
+}
+
+#[test]
+fn linked_worktrees_share_the_repository_scope() {
+    let root = data_dir();
+    let (home, main, linked, other) = (
+        root.join("home"),
+        root.join("main"),
+        root.join("linked"),
+        root.join("other"),
+    );
+    fs::create_dir_all(main.join("src")).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    git_init(&main);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "seed",
+        ],
+    );
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    git_init(&other);
+
+    let id = remembered_id(run_in(&home, &main, &["remember", "shared worktree note"]));
+    assert_eq!(
+        scope_of(&home, &id),
+        format!(
+            "repo:{}",
+            main.join(".git").canonicalize().unwrap().display()
+        )
+    );
+    for directory in [&linked, &main.join("src")] {
+        assert!(stdout(run_in(&home, directory, &["list"])).contains("shared worktree note"));
+        assert!(stdout(run_in(&home, directory, &["show", &id])).contains("shared worktree note"));
+    }
+    assert!(!run_in(&home, &other, &["show", &id]).status.success());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bare_repositories_use_their_own_scope_instead_of_global() {
+    let root = data_dir();
+    let (home, bare) = (root.join("home"), root.join("project.git"));
+    fs::create_dir_all(&root).unwrap();
+    git(
+        &root,
+        &["init", "--bare", "--quiet", bare.to_str().unwrap()],
+    );
+
+    let id = remembered_id(run_in(&home, &bare, &["remember", "bare repository note"]));
+    assert_eq!(
+        scope_of(&home, &id),
+        format!("repo:{}", bare.canonicalize().unwrap().display())
+    );
+    assert!(!stdout(run_in(&home, &root, &["list"])).contains("bare repository note"));
+
+    fs::remove_dir_all(root).unwrap();
 }
