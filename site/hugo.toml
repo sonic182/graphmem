@@ -50,11 +50,6 @@ pageRef = '/docs/cli'
 weight = 30
 
 [[menus.main]]
-name = 'MCP reference'
-pageRef = '/docs/mcp'
-weight = 40
-
-[[menus.main]]
 name = 'Build & configuration'
 pageRef = '/docs/setup'
 weight = 50

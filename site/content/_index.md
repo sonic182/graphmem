@@ -25,7 +25,6 @@ if needed. Package installation itself downloads no binary.
 ## Explore
 
 - [CLI reference](docs/cli.md) — store, search, and browse memories.
-- [MCP reference](docs/mcp.md) — connect another client and use the tools.
 - [Build and configuration](docs/setup.md) — source builds, CUDA, and tuning.
 - [Design](docs/design.md) — storage, retrieval, and architecture.
 - [Code-tool benchmark](docs/evaluation/code-tools-agent-benchmark.md) — results and limitations.

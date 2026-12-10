@@ -59,11 +59,6 @@ pub struct ConfigOverrides {
     pub retrieval: RetrievalOverrides,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeConfig {
-    pub worker_threads: usize,
-}
-
 #[cfg(feature = "code")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeConfig {
@@ -86,7 +81,6 @@ pub enum ConfigError {
 struct FileConfig {
     embedding: Option<FileEmbeddingConfig>,
     retrieval: Option<FileRetrievalConfig>,
-    runtime: Option<FileRuntimeConfig>,
     #[cfg(feature = "code")]
     code: Option<toml::Value>,
 }
@@ -124,11 +118,6 @@ struct FileRetrievalConfig {
     memory_seed_weight: Option<f64>,
     entity_anchor_weight: Option<f64>,
     damping: Option<f64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct FileRuntimeConfig {
-    worker_threads: Option<usize>,
 }
 
 fn read_file_config(data_dir: &Path) -> Result<FileConfig, ConfigError> {
@@ -239,27 +228,6 @@ pub fn retrieval_config(
     Ok(config)
 }
 
-pub fn runtime_config(data_dir: &Path) -> Result<RuntimeConfig, ConfigError> {
-    let file = read_file_config(data_dir)?;
-    let worker_threads = match env::var("GRAPHMEM_TOKIO_WORKER_THREADS") {
-        Ok(value) => value.parse::<usize>().map_err(|_| {
-            ConfigError::Invalid(
-                "GRAPHMEM_TOKIO_WORKER_THREADS must be a positive integer".to_owned(),
-            )
-        })?,
-        Err(_) => file
-            .runtime
-            .and_then(|runtime| runtime.worker_threads)
-            .unwrap_or(4),
-    };
-    if worker_threads == 0 || worker_threads > 64 {
-        return Err(ConfigError::Invalid(
-            "runtime.worker_threads must be between 1 and 64".to_owned(),
-        ));
-    }
-    Ok(RuntimeConfig { worker_threads })
-}
-
 #[cfg(feature = "code")]
 pub fn code_config(data_dir: &Path) -> Result<CodeConfig, ConfigError> {
     let file: FileCodeConfig = read_file_config(data_dir)?
@@ -352,7 +320,6 @@ mod tests {
         assert_eq!(config.revision, "file-revision");
         assert_eq!(config.backend, "cpu");
         assert_eq!(config.batch_size, None);
-        assert_eq!(super::runtime_config(&root).unwrap().worker_threads, 2);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- The MCP server (`gmem mcp`) and its `rmcp`, `schemars`, and `tokio`
+  dependencies. `gmem` is now CLI-only. Recall-log rows written by the MCP
+  server still read as source `mcp`.
+- The `[runtime]` config table and `GRAPHMEM_TOKIO_WORKER_THREADS`; they only
+  sized the MCP runtime. An existing `[runtime]` table is ignored.
+
 ## [0.18.0] - 2026-12-07
 
 ### Changed
