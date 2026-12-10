@@ -420,6 +420,12 @@ pub fn embedding_details(config: &EmbeddingConfig) -> Result<EmbeddingDetails, E
     Ok(details)
 }
 
+/// The token limit from the locally cached `config.json`, without fetching it.
+pub fn cached_token_limit(config: &EmbeddingConfig) -> Option<usize> {
+    let path = ModelCache::new(config).cached_file("config.json").ok()?;
+    token_limit(&fs::read(path).ok()?).ok().flatten()
+}
+
 /// Counts tokens with the active model's own tokenizer, read from the local
 /// model cache only, so it never loads weights or touches the network.
 pub struct TokenCounter {

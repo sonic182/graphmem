@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `gmem server start|stop|restart|status|run`: an optional resident process
+  that computes embeddings over a Unix domain socket (Linux and macOS), with a
+  length-prefixed JSON protocol, a lazy model load, and an idle exit after 5
+  minutes. The CLI does not use it yet; see [docs/cli.md](docs/cli.md#gmem-server).
 - `--format json` on every `gmem` command that prints results, including
   `gmem code`, so agents can parse the output; warnings stay on stderr.
 - `gmem update`, `gmem relate`, and `gmem stats`; `gmem remember` takes

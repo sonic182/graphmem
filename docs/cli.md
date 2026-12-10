@@ -26,7 +26,7 @@ the JSON. Errors are a plain-text message on stderr in both formats, plus a non-
 | `0` | Success |
 | `1` | Any other failure (storage, embedding model, `git`, a `gmem code` failure such as an unknown revision or a missing file, ...) |
 | `2` | Invalid request: bad or out-of-range argument, empty content or type, a non-finite or out-of-range importance, an empty relation, malformed or oversized (over 4 MiB) `--json -` payload, invalid configuration value (such as `--retrieval-damping 2`), invalid or read-only scope, `flush` without `--yes`, unknown `GRAPHMEM_SOURCE` |
-| `3` | A memory or entity was not found |
+| `3` | A memory or entity was not found, or `gmem server status` found no running server |
 
 `GRAPHMEM_SOURCE=agent` makes `search` and `show` log their recall events with
 source `agent` instead of `cli`, so [`gmem health`](#gmem-health) can tell
@@ -369,6 +369,58 @@ retrieval, not usefulness.
 Print the resolved database path and a health status line. Currently a
 fixed `status: healthy` if the database opened at all — there is no deeper
 check yet. `gmem stats` prints the store counts.
+
+## `gmem server`
+
+An optional resident process that computes embeddings, so a command does not
+reload the model each time. **The CLI does not use it yet**: a later change
+adds the client that sends embedding work to it. The server holds no data; the
+database, scopes, locks and the code index stay in the calling process. Output
+is plain text (`--format` is ignored). Linux and macOS only: on Windows the
+commands exit with code 2 and "not supported on Windows yet".
+
+| Command | Effect |
+| --- | --- |
+| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running with the configured model: prints `already running: ...` and exits 0. Running with a different model: exits 1, asking for `restart`. |
+| `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not. Exits 0 when nothing runs. |
+| `gmem server restart` | `stop`, then `start`. This is how a changed model or `config.toml` takes effect. |
+| `gmem server status` | Prints pid, socket, model, dimensions, uptime and idle seconds; exit 3 if no server runs. |
+| `gmem server run` | Runs in the foreground (systemd, launchd, debugging); stops on SIGTERM or Ctrl-C. Fails if a server already runs. |
+
+Files in `$GRAPHMEM_HOME` (default `~/.graphmem`): `server.pid`, `server.sock`
+(Unix domain socket), `server.lock`, and `server.log`, which receives the
+detached server's stdout and stderr. The data directory is made `0700` and the
+pid file and socket `0600`. The pid file is trusted only after the socket
+answers a `hello`; a dead pid or a refused connection is a stale server, and
+`start` replaces its files. The server reads its model and backend from the
+same environment variables and `config.toml` as other commands; `start` passes
+`--embedding-batch-size` on to the server. The socket path must fit the
+operating system's limit (about 100 bytes), so keep `GRAPHMEM_HOME` short.
+
+The server loads the model on the first `embed` request, not at startup, and
+keeps it until it exits. `hello` therefore reports the configured model without
+loading weights: `dimensions` is unknown until the first `embed`, and the token
+limit is read from the cached `config.json` (unknown while it is not cached).
+After 5 minutes without an `embed` or `ping` the server exits and removes its
+files. `GRAPHMEM_SERVER_IDLE_SECS` overrides that for tests; it is not a
+supported setting.
+
+Protocol (version 1): each message is a frame of a big-endian `u32` byte
+length and a JSON document, at most 8 MiB in either direction. Requests carry
+`"protocol": 1` and an `"op"`:
+
+| Request | Response |
+| --- | --- |
+| `{"op":"hello"}` | `{"type":"hello","protocol","version","pid","model","revision","dimensions","token_limit","uptime_secs","idle_secs"}` |
+| `{"op":"embed","kind":"query"\|"document","texts":[...]}` | `{"type":"embedded","vectors":[[...]],"warnings":[...]}` |
+| `{"op":"ping"}` | `{"type":"pong"}` |
+| `{"op":"shutdown"}` | `{"type":"shutting_down"}` |
+
+A bad frame, an unknown op, or an unsupported protocol version gets
+`{"type":"error","message"}` and the server closes that connection but keeps
+running; a failed `embed` gets the same error and leaves the connection open.
+Inference is serialized (one model, one lock), each connection has its own
+thread, and at most 16 connections are served at once.
 
 ## `gmem code`
 

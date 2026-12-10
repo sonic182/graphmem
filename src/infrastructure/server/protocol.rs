@@ -1,0 +1,180 @@
+//! Wire protocol of the embedding server: length-prefixed JSON frames (a
+//! big-endian `u32` byte count, then one JSON document) over any byte stream.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+use super::ServerError;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextKind {
+    Query,
+    Document,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request<S = String> {
+    Hello,
+    Embed { kind: TextKind, texts: Vec<S> },
+    Ping,
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope<S = String> {
+    protocol: u32,
+    #[serde(flatten)]
+    request: Request<S>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u32,
+    pub version: String,
+    pub pid: u32,
+    pub model: String,
+    pub revision: String,
+    /// `None` until the first `embed` has loaded the model.
+    pub dimensions: Option<usize>,
+    /// From the cached `config.json`; `None` while it is not cached.
+    pub token_limit: Option<usize>,
+    pub uptime_secs: u64,
+    /// Seconds since the last `embed` or `ping`.
+    pub idle_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Embedded {
+    pub vectors: Vec<Vec<f32>>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Hello(Hello),
+    Embedded(Embedded),
+    Pong,
+    ShuttingDown,
+    Error { message: String },
+}
+
+pub fn parse_request(frame: &[u8]) -> Result<Request, ServerError> {
+    let envelope: Envelope = serde_json::from_slice(frame)
+        .map_err(|error| ServerError::Protocol(format!("bad request: {error}")))?;
+    if envelope.protocol != PROTOCOL_VERSION {
+        return Err(ServerError::Protocol(format!(
+            "unsupported protocol {}; this server speaks {PROTOCOL_VERSION}",
+            envelope.protocol
+        )));
+    }
+    Ok(envelope.request)
+}
+
+pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> Result<(), ServerError> {
+    let payload = serde_json::to_vec(value)
+        .map_err(|error| ServerError::Protocol(format!("cannot encode frame: {error}")))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(ServerError::Protocol(format!(
+            "frame of {} bytes exceeds the {MAX_FRAME_BYTES} byte limit",
+            payload.len()
+        )));
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    writer.write_all(&frame)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Returns `None` when the peer closed the stream between frames. A declared
+/// length over the limit is rejected before any payload is read.
+pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError> {
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    if length > MAX_FRAME_BYTES {
+        return Err(ServerError::Protocol(format!(
+            "frame of {length} bytes exceeds the {MAX_FRAME_BYTES} byte limit"
+        )));
+    }
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+/// A blocking client over one connection; requests are answered in order.
+pub struct Client<S: Read + Write> {
+    stream: S,
+}
+
+impl<S: Read + Write> Client<S> {
+    pub fn new(stream: S) -> Self {
+        Self { stream }
+    }
+
+    fn call(&mut self, request: Request<&str>) -> Result<Response, ServerError> {
+        write_frame(
+            &mut self.stream,
+            &Envelope {
+                protocol: PROTOCOL_VERSION,
+                request,
+            },
+        )?;
+        let frame = read_frame(&mut self.stream)?.ok_or_else(|| {
+            ServerError::Protocol("server closed the connection without answering".to_owned())
+        })?;
+        match serde_json::from_slice(&frame)
+            .map_err(|error| ServerError::Protocol(format!("bad response: {error}")))?
+        {
+            Response::Error { message } => Err(ServerError::Remote(message)),
+            response => Ok(response),
+        }
+    }
+
+    pub fn hello(&mut self) -> Result<Hello, ServerError> {
+        match self.call(Request::Hello)? {
+            Response::Hello(hello) => Ok(hello),
+            other => Err(unexpected("hello", &other)),
+        }
+    }
+
+    pub fn ping(&mut self) -> Result<(), ServerError> {
+        match self.call(Request::Ping)? {
+            Response::Pong => Ok(()),
+            other => Err(unexpected("ping", &other)),
+        }
+    }
+
+    pub fn embed(&mut self, kind: TextKind, texts: &[&str]) -> Result<Embedded, ServerError> {
+        match self.call(Request::Embed {
+            kind,
+            texts: texts.to_vec(),
+        })? {
+            Response::Embedded(embedded) => Ok(embedded),
+            other => Err(unexpected("embed", &other)),
+        }
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), ServerError> {
+        match self.call(Request::Shutdown)? {
+            Response::ShuttingDown => Ok(()),
+            other => Err(unexpected("shutdown", &other)),
+        }
+    }
+}
+
+fn unexpected(op: &str, response: &Response) -> ServerError {
+    ServerError::Protocol(format!("unexpected answer to {op}: {response:?}"))
+}

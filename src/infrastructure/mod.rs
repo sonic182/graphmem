@@ -10,4 +10,5 @@ mod modernbert;
 #[cfg(feature = "code")]
 pub mod outline;
 pub mod repository;
+pub mod server;
 pub mod sqlite;

@@ -15,10 +15,15 @@ use graphmem::{
         SemanticError,
     },
     domain::AccessSource,
-    infrastructure::config::{ConfigError, ConfigOverrides, RetrievalOverrides},
+    infrastructure::{
+        config::{ConfigError, ConfigOverrides, RetrievalOverrides},
+        server::ServerError,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+mod server;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 enum Format {
@@ -99,6 +104,11 @@ enum Command {
     Migrate,
     Version,
     Tui,
+    /// Optional resident process that computes embeddings; text output only.
+    Server {
+        #[command(subcommand)]
+        command: server::ServerCommand,
+    },
     /// Outline and find symbols in a Git checkout.
     #[cfg(feature = "code")]
     Code(CodeArgs),
@@ -349,7 +359,10 @@ pub fn exit_code(error: &(dyn Error + 'static)) -> i32 {
                 message,
             })),
         ) if is_rejected_input(field, message) => 2,
-        _ => 1,
+        _ => match error.downcast_ref::<ServerError>() {
+            Some(ServerError::NotRunning) => 3,
+            _ => 1,
+        },
     }
 }
 
@@ -666,6 +679,7 @@ pub fn run() -> CliResult {
             |_| say!("gmem {}", env!("CARGO_PKG_VERSION")),
         )?,
         Command::Tui => crate::tui::run(overrides)?,
+        Command::Server { command } => server::run(command, overrides)?,
         #[cfg(feature = "code")]
         Command::Code(args) => run_code(format, args)?,
     }
