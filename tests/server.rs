@@ -750,18 +750,20 @@ fn a_server_that_cannot_embed_falls_back_to_the_local_path() {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     assert_eq!(code(&home.gmem_with(&served, &["server", "start"])), 0);
-    wait_until("the server has been idle for 2 s", || idle_secs(&home) >= 2);
 
     let output = search(&home, &envs);
 
     assert_eq!(code(&output), 0, "{output:?}");
     let errors = stderr(&output);
-    assert!(errors.contains("embedding server not used"), "{errors}");
+    // The server's own refusal, so it was asked to embed.
+    assert!(
+        errors.contains("embedding server not used: server refused the request"),
+        "{errors}"
+    );
     assert!(
         errors.contains("embedding unavailable; using lexical recall"),
         "{errors}"
     );
-    assert!(idle_secs(&home) < 2, "the server was not asked to embed");
 }
 
 #[test]
