@@ -9,6 +9,14 @@ Installing the npm package or loading a plugin does not download a binary.
 Only the `graphmem` command (for example `npx -y @sonic182/graphmem version`)
 downloads it, on its first run.
 
+## Faster recalls (optional)
+
+Agents call `gmem search` from the shell, and each call loads the embedding
+model. To keep it resident, run `gmem server start` yourself, for example from
+a SessionStart hook or your shell profile. It is idempotent and the server exits
+after 5 minutes idle. Plugins never start it, and the guidance does not mention
+it. See [Keeping the model loaded](setup.md#keeping-the-model-loaded).
+
 ## Claude Code
 
 ```sh
