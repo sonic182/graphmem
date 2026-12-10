@@ -111,7 +111,8 @@ missing file) exit with 1 and a message on stderr.
   outlined at their real lines in the file, including inside Elixir `~H`.
 - The first call in a large checkout that was never indexed can be slow. To
   build the index ahead of time, or to see which files were skipped, run
-  `gmem code index` in the checkout.
+  `gmem code index` in the checkout. Code commands need no embedding model, so
+  `gmem server` does not affect them.
 
 ## Relation to memory
 
