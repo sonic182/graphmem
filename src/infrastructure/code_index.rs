@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
-use super::sqlite::{Database, Result, StorageError};
+use super::{
+    file_lock::FileLock,
+    sqlite::{Database, Result, StorageError},
+};
 use crate::domain::{CodeSymbol, Coverage, SourcePoint};
 
 /// Bump when the schema or the extracted symbols change; a mismatch rebuilds
@@ -96,6 +99,7 @@ pub struct SymbolMatch {
 
 pub struct CodeIndex {
     connection: Connection,
+    lock_path: PathBuf,
 }
 
 impl CodeIndex {
@@ -137,30 +141,62 @@ impl CodeIndex {
 
     fn connect(path: &Path) -> Result<Self> {
         let connection = Connection::open(path)?;
-        connection.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;",
-        )?;
-        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version != INDEX_VERSION {
-            connection.execute_batch(&format!(
-                "BEGIN; {SCHEMA} PRAGMA user_version = {INDEX_VERSION}; COMMIT;"
-            ))?;
+        connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let index = Self {
+            connection,
+            lock_path: PathBuf::from(lock_path),
+        };
+        if !index.is_ready()? {
+            let _lock = index.lock()?;
+            if !index.is_ready()? {
+                index.connection.execute_batch(&format!(
+                    "PRAGMA journal_mode = WAL;
+                     BEGIN; {SCHEMA} PRAGMA user_version = {INDEX_VERSION}; COMMIT;"
+                ))?;
+            }
         }
-        Ok(Self { connection })
+        Ok(index)
+    }
+
+    /// Whether the database is in WAL mode with the current schema. Switching
+    /// the mode or the schema needs the lock; checking does not.
+    fn is_ready(&self) -> Result<bool> {
+        let mode: String = self
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let version: i64 = self
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(mode.eq_ignore_ascii_case("wal") && version == INDEX_VERSION)
+    }
+
+    /// Waits for the exclusive lock that serializes index writers across
+    /// processes; readers never take it.
+    pub fn lock(&self) -> Result<FileLock> {
+        Ok(FileLock::exclusive(&self.lock_path)?)
     }
 
     pub fn ensure_checkout(&self, root: &str) -> Result<i64> {
+        let find = |connection: &Connection| {
+            connection
+                .query_row("SELECT id FROM checkouts WHERE root = ?1", [root], |row| {
+                    row.get(0)
+                })
+                .optional()
+        };
+        if let Some(id) = find(&self.connection)? {
+            return Ok(id);
+        }
         self.connection.execute(
             "INSERT INTO checkouts (root) VALUES (?1) ON CONFLICT (root) DO NOTHING",
             [root],
         )?;
-        Ok(self.connection.query_row(
-            "SELECT id FROM checkouts WHERE root = ?1",
-            [root],
-            |row| row.get(0),
-        )?)
+        find(&self.connection)?.ok_or(StorageError::Invalid {
+            field: "checkout",
+            message: "checkout row missing after insert",
+        })
     }
 
     pub fn files(&self, checkout: i64) -> Result<Vec<IndexedFile>> {

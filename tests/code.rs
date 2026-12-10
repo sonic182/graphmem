@@ -1208,3 +1208,67 @@ fn code_failures_map_to_exit_codes() {
     assert_eq!(code(&["code", "diff", "no-such-revision"]), Some(1));
     assert_eq!(code(&["code", "outline", "app/missing.py"]), Some(1));
 }
+
+#[test]
+fn concurrent_refreshes_agree_and_index_each_file_once() {
+    const PROCESSES: usize = 8;
+    let sandbox = Sandbox::new("concurrent");
+    let run_all = |args: &[&str]| -> Vec<Output> {
+        std::thread::scope(|scope| {
+            let handles = (0..PROCESSES)
+                .map(|_| scope.spawn(|| sandbox.gmem(&sandbox.repo, args)))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("gmem thread finishes"))
+                .collect()
+        })
+    };
+    let succeeded = |outputs: Vec<Output>| -> Vec<String> {
+        outputs
+            .into_iter()
+            .map(|output| {
+                assert!(
+                    output.status.success(),
+                    "concurrent gmem failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).expect("stdout is UTF-8")
+            })
+            .collect()
+    };
+    let indexed_total = |outputs: Vec<String>| -> u64 {
+        outputs
+            .iter()
+            .map(|stdout| {
+                serde_json::from_str::<serde_json::Value>(stdout).expect("stdout is JSON")
+                    ["indexed"]
+                    .as_u64()
+                    .expect("indexed is a number")
+            })
+            .sum()
+    };
+
+    let finds = succeeded(run_all(&["code", "find", "load_config"]));
+    assert!(finds.iter().all(|found| found == &finds[0]), "{finds:?}");
+    assert_eq!(
+        finds[0],
+        "app/service.py:9-10\tfunction load_config\tdef load_config(path):\n"
+    );
+
+    let service = sandbox.repo.join("app/service.py");
+    for round in 1..=3 {
+        let mut source = fs::read_to_string(&service).expect("service is readable");
+        source.insert(0, '\n');
+        fs::write(&service, source).expect("service is edited");
+        let report = succeeded(run_all(&["code", "index", "--format", "json"]));
+        assert_eq!(indexed_total(report), 1, "round {round}");
+        let finds = succeeded(run_all(&["code", "find", "load_config"]));
+        let line = 9 + round;
+        let expected = format!(
+            "app/service.py:{line}-{}\tfunction load_config\tdef load_config(path):\n",
+            line + 1
+        );
+        assert!(finds.iter().all(|found| found == &expected), "{finds:?}");
+    }
+}
