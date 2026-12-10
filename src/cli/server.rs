@@ -117,6 +117,11 @@ mod unix {
         writeln!(out, "pid: {}", hello.pid)?;
         writeln!(out, "socket: {}", paths.socket.display())?;
         writeln!(out, "model: {} (revision {})", hello.model, hello.revision)?;
+        if hello.backend.is_empty() {
+            writeln!(out, "backend: unknown")?;
+        } else {
+            writeln!(out, "backend: {}", hello.backend)?;
+        }
         match hello.dimensions {
             Some(dimensions) => writeln!(out, "dimensions: {dimensions}")?,
             None => writeln!(out, "dimensions: unknown until the model is loaded")?,

@@ -32,6 +32,12 @@ pub enum EmbeddingError {
     Architecture(Option<String>),
     #[error("embedding model returned {actual} vectors for {expected} documents")]
     VectorCount { expected: usize, actual: usize },
+    /// The embedding server was not used and the in-process model failed too.
+    #[error("{notice}; the in-process model failed too: {source}")]
+    ServerThenLocal {
+        notice: String,
+        source: Box<EmbeddingError>,
+    },
 }
 
 #[derive(Deserialize)]

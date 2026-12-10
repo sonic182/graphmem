@@ -386,7 +386,7 @@ commands exit with code 2 and "not supported on Windows yet".
 | `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running and usable by this configuration: prints `already running: ...` and exits 0. Running with a different model, revision, backend or gmem version, which commands would refuse to use: exits 1, asking for `restart`. Other changed settings (batch size, cache directory) are not compared and need `restart`. Exits 2 when embeddings are disabled. |
 | `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not. Exits 0 when nothing runs. |
 | `gmem server restart` | `stop`, then `start`. This is how a changed model or `config.toml` takes effect. |
-| `gmem server status` | Prints pid, socket, model, dimensions, uptime and idle seconds; exit 3 if no server runs. |
+| `gmem server status` | Prints pid, socket, model, backend, dimensions, uptime and idle seconds; exit 3 if no server runs. |
 | `gmem server run` | Runs in the foreground (systemd, launchd, debugging); stops on SIGTERM or Ctrl-C. Fails if a server already runs. |
 
 Files in `$GRAPHMEM_HOME` (default `~/.graphmem`): `server.pid`, `server.sock`

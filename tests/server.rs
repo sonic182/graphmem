@@ -139,6 +139,7 @@ fn start_status_and_stop_manage_the_server_files() {
     let status = home.gmem(&["server", "status"]);
     assert_eq!(code(&status), 0);
     assert!(stdout(&status).contains(&format!("pid: {pid}")));
+    assert!(stdout(&status).contains("backend: auto"));
 
     let again = home.gmem(&["server", "start"]);
     assert_eq!(code(&again), 0);
@@ -632,8 +633,13 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// A server that answers `hello` and then never answers `embed`.
-fn stalled_server(home: &Home, backend: &str) -> std::sync::mpsc::Receiver<()> {
+/// A server that answers `hello`. With `served` it answers every `embed` with
+/// a vector per text and counts the requests; without, it never answers.
+fn fake_server(
+    home: &Home,
+    backend: &str,
+    served: Option<std::sync::Arc<AtomicUsize>>,
+) -> std::sync::mpsc::Receiver<()> {
     use graphmem::infrastructure::server::{Hello, protocol};
     use std::os::unix::net::UnixListener;
 
@@ -645,12 +651,29 @@ fn stalled_server(home: &Home, backend: &str) -> std::sync::mpsc::Receiver<()> {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             let (config, backend, asked) = (config.clone(), backend.clone(), asked.clone());
+            let served = served.clone();
             thread::spawn(move || {
                 while let Ok(Some(frame)) = protocol::read_frame(&mut stream) {
                     match protocol::parse_request(&frame).unwrap() {
-                        protocol::Request::Embed { .. } => {
-                            asked.send(()).unwrap();
-                            thread::sleep(Duration::from_secs(600));
+                        protocol::Request::Embed { texts, .. } => {
+                            let _ = asked.send(());
+                            let Some(served) = &served else {
+                                thread::sleep(Duration::from_secs(600));
+                                return;
+                            };
+                            served.fetch_add(1, Ordering::SeqCst);
+                            let vectors = texts
+                                .iter()
+                                .map(|text| vec![text.len() as f32, 1.0])
+                                .collect();
+                            protocol::write_frame(
+                                &mut stream,
+                                &protocol::Response::Embedded(server::Embedded {
+                                    vectors,
+                                    warnings: Vec::new(),
+                                }),
+                            )
+                            .unwrap();
                         }
                         _ => protocol::write_frame(
                             &mut stream,
@@ -679,7 +702,7 @@ fn stalled_server(home: &Home, backend: &str) -> std::sync::mpsc::Receiver<()> {
 #[test]
 fn a_stalled_server_never_blocks_other_writers() {
     let home = Home::new();
-    let embeds = stalled_server(&home, "cpu");
+    let embeds = fake_server(&home, "cpu", None);
     let mut envs = unavailable_model(&home);
     envs.push(("GRAPHMEM_EMBEDDING_BACKEND".to_owned(), "cpu".to_owned()));
     let stalled = KillOnDrop(
@@ -717,4 +740,34 @@ fn start_refuses_a_server_with_another_backend() {
     assert!(errors.contains("auto backend"), "{errors}");
     assert!(errors.contains("gmem server restart"), "{errors}");
     assert_eq!(code(&home.gmem_with(&auto, &["server", "start"])), 0);
+}
+
+#[test]
+fn remember_and_search_use_a_compatible_server_end_to_end() {
+    let home = Home::new();
+    let served = std::sync::Arc::new(AtomicUsize::new(0));
+    let _embeds = fake_server(&home, "cpu", Some(served.clone()));
+    let mut envs = unavailable_model(&home);
+    envs.push(("GRAPHMEM_EMBEDDING_BACKEND".to_owned(), "cpu".to_owned()));
+    let envs: Vec<(&str, &str)> = envs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+
+    let remembered = home.gmem_with(&envs, &["remember", "retry the upload queue"]);
+    assert_eq!(code(&remembered), 0, "{remembered:?}");
+    assert_eq!(stderr(&remembered), "");
+    let found = home.gmem_with(&envs, &["--format", "json", "search", "retry queue"]);
+
+    // The local model is unavailable, so results can only come from the server.
+    assert_eq!(code(&found), 0, "{found:?}");
+    assert_eq!(stderr(&found), "");
+    let found: serde_json::Value = serde_json::from_str(&stdout(&found)).unwrap();
+    let results = found["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{found}");
+    assert_eq!(results[0]["memory"]["content"], "retry the upload queue");
+    assert!(
+        served.load(Ordering::SeqCst) >= 2,
+        "remember and search both embed"
+    );
 }

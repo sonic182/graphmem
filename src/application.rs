@@ -919,6 +919,13 @@ impl MemoryService {
 /// documents the write asks for and rolls back, they are embedded, and the
 /// real pass is handed those vectors. A write that asks for none (such as a
 /// metadata-only update) finishes in the first pass.
+///
+/// The price is a second pass over the write: its validation, graph inserts
+/// and lookups, a few milliseconds of SQLite work. The alternative, embedding
+/// inside the transaction, holds the write lock for as long as a server or a
+/// first model load takes, and `VectorSink` cannot be fed beforehand because
+/// which entities and edges still lack vectors is only known inside the
+/// transaction.
 fn write_with_vectors<M: EmbeddingModel, T>(
     embedder: Option<&M>,
     mut write: impl FnMut(

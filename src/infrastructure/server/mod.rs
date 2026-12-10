@@ -68,7 +68,7 @@ impl ServerError {
 impl ServerError {
     /// Whether the connection broke under a request, as opposed to a timeout
     /// or a refusal. Which I/O error a hang-up shows as depends on the platform
-    /// (macOS reports `EPROTOTYPE` for a write to a closed Unix socket), so
+    /// (on macOS even setting a socket option on a closed connection fails), so
     /// any I/O failure other than a timeout counts.
     pub(crate) fn connection_lost(&self) -> bool {
         match self {

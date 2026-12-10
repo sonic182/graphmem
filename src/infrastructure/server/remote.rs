@@ -131,14 +131,31 @@ impl RemoteEmbedder {
         }
         let local = match self.local.get() {
             Some(local) => local,
-            None => {
-                let embedder = Embedder::load(&self.config)?;
-                self.local.get_or_init(|| Box::new(embedder))
-            }
+            None => match Embedder::load(&self.config) {
+                Ok(embedder) => self.local.get_or_init(|| Box::new(embedder)),
+                Err(error) => return Err(self.with_server_notice(error)),
+            },
         };
         match kind {
             TextKind::Query => texts.iter().map(|text| local.embed_query(text)).collect(),
             TextKind::Document => local.embed_documents(texts),
+        }
+    }
+
+    /// When the server was just given up on and the local model fails as well,
+    /// the notice travels with the error instead of being lost with it.
+    fn with_server_notice(&self, error: EmbeddingError) -> EmbeddingError {
+        let Some(notice) = self.last_notice.borrow().clone() else {
+            return error;
+        };
+        let mut notices = self.notices.borrow_mut();
+        let Some(position) = notices.iter().position(|pending| *pending == notice) else {
+            return error;
+        };
+        notices.remove(position);
+        EmbeddingError::ServerThenLocal {
+            notice,
+            source: Box::new(error),
         }
     }
 
@@ -249,8 +266,14 @@ impl RemoteEmbedder {
                 .client
                 .as_mut()
                 .expect("the connection was just opened");
-            client.stream().set_read_timeout(Some(timeout))?;
-            match client.embed(kind, texts) {
+            // Setting a socket option on a connection the peer has closed fails
+            // on macOS (EINVAL); that is a lost connection like any other.
+            let sent = client
+                .stream()
+                .set_read_timeout(Some(timeout))
+                .map_err(ServerError::from)
+                .and_then(|()| client.embed(kind, texts));
+            match sent {
                 Ok(reply) => return Ok(reply),
                 Err(error) if matches!(error, ServerError::Remote(_)) => return Err(error),
                 Err(error) => {
@@ -452,7 +475,9 @@ mod tests {
 
         let texts: Vec<String> = (0..600).map(|index| "x".repeat(index % 7 + 1)).collect();
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let vectors = remote.embed_documents(&refs).unwrap();
+        let vectors = remote
+            .embed_documents(&refs)
+            .unwrap_or_else(|error| panic!("{error}; notices: {:?}", remote.take_warnings()));
         let expected: Vec<Vec<f32>> = texts
             .iter()
             .map(|text| vec![text.len() as f32; DIMENSIONS])
@@ -495,13 +520,15 @@ mod tests {
         let texts = vec!["x"; 40];
         let error = remote.embed_documents(&texts).unwrap_err();
 
-        assert!(matches!(error, EmbeddingError::Cache(_)), "{error}");
-        assert_eq!(*batches.lock().unwrap(), [PROBE_TEXTS, 24]);
-        let warnings = remote.take_warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let EmbeddingError::ServerThenLocal { notice, source } = &error else {
+            panic!("{error}");
+        };
+        assert!(notice.starts_with("embedding server not used"), "{notice}");
+        assert!(matches!(**source, EmbeddingError::Cache(_)), "{error}");
+        assert_eq!(*batches.lock().unwrap(), [PROBE_TEXTS, 24], "{error}");
         assert!(
-            warnings[0].starts_with("embedding server not used"),
-            "{warnings:?}"
+            remote.take_warnings().is_empty(),
+            "the notice is in the error, and no truncation warning of the first chunk remains"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -531,8 +558,7 @@ mod tests {
 
     #[test]
     fn any_io_failure_but_a_timeout_counts_as_a_lost_connection() {
-        // macOS reports a write to a hung-up Unix socket as EPROTOTYPE (41).
-        assert!(ServerError::Io(io::Error::from_raw_os_error(41)).connection_lost());
+        assert!(ServerError::Io(io::ErrorKind::InvalidInput.into()).connection_lost());
         assert!(ServerError::Io(io::ErrorKind::BrokenPipe.into()).connection_lost());
         assert!(ServerError::Closed.connection_lost());
         assert!(!ServerError::Io(io::ErrorKind::TimedOut.into()).connection_lost());
@@ -555,11 +581,10 @@ mod tests {
         let batches = fake_server(&ServerPaths::new(&dir), "test/other");
         let remote = embedder(&dir, "test/model");
 
-        assert!(remote.embed_query("x").is_err());
-        let warnings = remote.take_warnings();
-        assert!(warnings[0].contains("test/other@main"), "{warnings:?}");
-        assert!(warnings[0].contains("test/model@main"), "{warnings:?}");
-        assert!(warnings[0].contains("gmem server restart"), "{warnings:?}");
+        let error = remote.embed_query("x").unwrap_err().to_string();
+        assert!(error.contains("test/other@main"), "{error}");
+        assert!(error.contains("test/model@main"), "{error}");
+        assert!(error.contains("gmem server restart"), "{error}");
         assert!(batches.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
