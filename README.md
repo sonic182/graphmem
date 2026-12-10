@@ -76,6 +76,20 @@ Data lives in `~/.graphmem`; set `GRAPHMEM_HOME` to use another directory.
 
 [CLI reference](docs/cli.md)
 
+## Keeping the model loaded
+
+Every `gmem` call that needs embeddings loads the model, which dominates the time of a search (about 256 ms with the default MiniLM model, about 40 ms with a resident model) and grows with larger models. An optional local server keeps the model in memory:
+
+```sh
+gmem server start     # start it detached (no-op if already running)
+gmem server status    # model, uptime, idle time; exit 3 if not running
+gmem server restart   # pick up a changed model or config.toml
+gmem server stop
+gmem server run       # foreground, for systemd, launchd or debugging
+```
+
+It is never required. When a compatible server is running, `search`, `remember`, `update`, `relate` and `reembed` use it automatically; otherwise they load the model themselves, so nothing breaks if it is missing, stale or stopped. It exits on its own after 5 minutes without requests and keeps its state files in the data directory. It helps most with larger models and many agent calls in a row. Set `GRAPHMEM_SERVER=off` to ignore it, for example when debugging. See the [server reference](docs/cli.md#gmem-server).
+
 ## Code navigation (optional)
 
 Release binaries include these commands; source builds need `--features code`.
