@@ -25,7 +25,10 @@ pub fn run(connection: &mut Connection, database: &Path) -> Result<()> {
     }
     let mut lock_path = database.as_os_str().to_owned();
     lock_path.push(".migrate.lock");
-    let _lock = FileLock::exclusive(Path::new(&lock_path))?;
+    let _lock = FileLock::exclusive(
+        Path::new(&lock_path),
+        "waiting for another gmem process to migrate the database",
+    )?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
              version INTEGER PRIMARY KEY,

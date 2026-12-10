@@ -23,6 +23,7 @@ use crate::{
 };
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const UNREADABLE: &str = "unreadable: ";
 const WRITE_BATCH: usize = 256;
 
 pub const DEFAULT_FIND_LIMIT: usize = 20;
@@ -392,6 +393,22 @@ enum Stat {
     Skipped,
 }
 
+struct Scan<'a> {
+    known: HashMap<String, IndexedFile>,
+    kept: HashSet<&'a str>,
+    pending: Vec<(&'a str, FileStamp)>,
+}
+
+impl Scan<'_> {
+    fn is_current(&self) -> bool {
+        self.pending.is_empty()
+            && self
+                .known
+                .keys()
+                .all(|path| self.kept.contains(path.as_str()))
+    }
+}
+
 enum Parsed {
     Rows(FileRows),
     Failed(String),
@@ -433,6 +450,81 @@ impl CodeService {
         };
         paths.truncate(self.max_files);
 
+        let mut scan = self.scan(&root, checkout, &paths, &mut report)?;
+        let _lock = if scan.is_current() {
+            None
+        } else {
+            let lock = self.index.lock()?;
+            report = IndexReport {
+                root: root.clone(),
+                truncated: report.truncated,
+                ..IndexReport::default()
+            };
+            scan = self.scan(&root, checkout, &paths, &mut report)?;
+            Some(lock)
+        };
+        let Scan {
+            known,
+            mut kept,
+            pending,
+        } = scan;
+        if !pending.is_empty() {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(self.thread_count())
+                .build()
+                .map_err(|error| code_error(format!("indexing threads: {error}")))?;
+            for (batch, chunk) in pending.chunks(WRITE_BATCH).enumerate() {
+                progress(batch * WRITE_BATCH, pending.len());
+                let parsed = pool.install(|| {
+                    chunk
+                        .par_iter()
+                        .map(|(path, stamp)| parse_file(&root, path, *stamp))
+                        .collect::<Vec<_>>()
+                });
+                let mut rows = Vec::with_capacity(chunk.len());
+                for ((path, stamp), parsed) in chunk.iter().zip(parsed) {
+                    match parsed {
+                        Parsed::Rows(file) => {
+                            if matches!(file.coverage, Coverage::Skipped(_)) {
+                                report.skipped += 1;
+                            } else {
+                                report.indexed += 1;
+                            }
+                            rows.push(file);
+                            kept.insert(path);
+                        }
+                        Parsed::Failed(error) => {
+                            report.failed.push(format!("{path}: {error}"));
+                            rows.push(failed_rows(path, *stamp, &error));
+                            kept.insert(path);
+                        }
+                    }
+                }
+                self.index.replace_files(checkout, &rows)?;
+            }
+        }
+        progress(pending.len(), pending.len());
+        let removed = known
+            .keys()
+            .map(String::as_str)
+            .filter(|path| !kept.contains(path))
+            .collect::<Vec<_>>();
+        if !removed.is_empty() {
+            self.index.remove_files(checkout, &removed)?;
+        }
+        report.removed = removed.len();
+        Ok(report)
+    }
+
+    /// Compares the checkout's files with the index without writing, counting
+    /// what is already current in `report`.
+    fn scan<'a>(
+        &self,
+        root: &Path,
+        checkout: i64,
+        paths: &'a [PathBuf],
+        report: &mut IndexReport,
+    ) -> Result<Scan<'a>> {
         let known = self
             .index
             .files(checkout)?
@@ -441,12 +533,12 @@ impl CodeService {
             .collect::<HashMap<_, _>>();
         let mut kept = HashSet::new();
         let mut pending = Vec::new();
-        for path in &paths {
+        for path in paths {
             let Some(path) = path.to_str() else {
                 report.skipped += 1;
                 continue;
             };
-            match stat(&root, path, known.get(path)) {
+            match stat(root, path, known.get(path)) {
                 Stat::Unchanged => {
                     if known
                         .get(path)
@@ -462,46 +554,11 @@ impl CodeService {
                 Stat::Skipped => report.skipped += 1,
             }
         }
-        if !pending.is_empty() {
-            let pool = ThreadPoolBuilder::new()
-                .num_threads(self.thread_count())
-                .build()
-                .map_err(|error| code_error(format!("indexing threads: {error}")))?;
-            for (batch, chunk) in pending.chunks(WRITE_BATCH).enumerate() {
-                progress(batch * WRITE_BATCH, pending.len());
-                let parsed = pool.install(|| {
-                    chunk
-                        .par_iter()
-                        .map(|(path, stamp)| parse_file(&root, path, *stamp))
-                        .collect::<Vec<_>>()
-                });
-                let mut rows = Vec::with_capacity(chunk.len());
-                for ((path, _), parsed) in chunk.iter().zip(parsed) {
-                    match parsed {
-                        Parsed::Rows(file) => {
-                            if matches!(file.coverage, Coverage::Skipped(_)) {
-                                report.skipped += 1;
-                            } else {
-                                report.indexed += 1;
-                            }
-                            rows.push(file);
-                            kept.insert(path);
-                        }
-                        Parsed::Failed(error) => report.failed.push(format!("{path}: {error}")),
-                    }
-                }
-                self.index.replace_files(checkout, &rows)?;
-            }
-        }
-        progress(pending.len(), pending.len());
-        let removed = known
-            .keys()
-            .map(String::as_str)
-            .filter(|path| !kept.contains(path))
-            .collect::<Vec<_>>();
-        self.index.remove_files(checkout, &removed)?;
-        report.removed = removed.len();
-        Ok(report)
+        Ok(Scan {
+            known,
+            kept,
+            pending,
+        })
     }
 
     /// Outlines one file of the checkout containing `directory`, re-indexing
@@ -513,15 +570,35 @@ impl CodeService {
             return Err(code_error(format!("{path}: unsupported file type")));
         }
         let checkout = self.index.ensure_checkout(&root_key(&root)?)?;
-        let known = self.index.file(checkout, &path)?;
-        match stat(&root, &path, known.as_ref()) {
+        let mut known = self.index.file(checkout, &path)?;
+        let mut state = stat(&root, &path, known.as_ref());
+        let writes = match state {
+            Stat::Unchanged => false,
+            Stat::Changed(_) => true,
+            Stat::Skipped => known.is_some(),
+        };
+        let _lock = if !writes {
+            None
+        } else {
+            let lock = self.index.lock()?;
+            known = self.index.file(checkout, &path)?;
+            state = stat(&root, &path, known.as_ref());
+            Some(lock)
+        };
+        match state {
             Stat::Unchanged => {}
             Stat::Changed(stamp) => match parse_file(&root, &path, stamp) {
                 Parsed::Rows(file) => self.index.replace_files(checkout, &[file])?,
-                Parsed::Failed(error) => return Err(code_error(format!("{path}: {error}"))),
+                Parsed::Failed(error) => {
+                    self.index
+                        .replace_files(checkout, &[failed_rows(&path, stamp, &error)])?;
+                    return Err(code_error(format!("{path}: {error}")));
+                }
             },
             Stat::Skipped => {
-                self.index.remove_files(checkout, &[&path])?;
+                if known.is_some() {
+                    self.index.remove_files(checkout, &[&path])?;
+                }
                 return Err(code_error(format!(
                     "{path}: not indexed (larger than {MAX_FILE_BYTES} bytes, not a regular \
                      file, or outside the checkout)"
@@ -599,12 +676,30 @@ fn stat(root: &Path, path: &str, known: Option<&IndexedFile>) -> Stat {
         return Stat::Skipped;
     }
     let stamp = FileStamp::of(&metadata);
-    if known.is_some_and(|file| file.stamp == stamp) {
-        return Stat::Unchanged;
+    if let Some(file) = known.filter(|file| file.stamp == stamp) {
+        let retry = matches!(&file.coverage, Coverage::Skipped(reason) if reason.starts_with(UNREADABLE))
+            && fs::File::open(root.join(path)).is_ok();
+        if !retry {
+            return Stat::Unchanged;
+        }
     }
     match root.join(path).canonicalize() {
         Ok(real) if real.starts_with(root) => Stat::Changed(stamp),
         _ => Stat::Skipped,
+    }
+}
+
+/// A placeholder row so a file that cannot be read is not retried until it
+/// changes, which keeps the index current and lock-free for readers.
+fn failed_rows(path: &str, stamp: FileStamp, error: &str) -> FileRows {
+    FileRows {
+        path: path.to_owned(),
+        language: CodeLanguage::for_path(Path::new(path))
+            .map_or("unknown", CodeLanguage::name)
+            .to_owned(),
+        stamp,
+        coverage: Coverage::Skipped(format!("{UNREADABLE}{error}")),
+        symbols: Vec::new(),
     }
 }
 
