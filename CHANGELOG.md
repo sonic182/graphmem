@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contain `..`, absolute paths, or characters outside letters, digits,
   `-_.+` and `/`.
 
+- The minimum supported Rust version is now 1.89 (`File::lock`, used for
+  download locks).
+
 ### Fixed
 
 - A model pinned to a full commit hash in `revision` is now recognized as

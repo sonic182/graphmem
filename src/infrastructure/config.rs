@@ -189,8 +189,10 @@ pub fn embedding_config(
         batch_size,
         hub: hub_config(&|name| env_value(name)),
     };
-    validate_hub_path("model", &config.model)?;
-    validate_hub_path("revision", &config.revision)?;
+    if config.enabled {
+        validate_hub_path("model", &config.model)?;
+        validate_hub_path("revision", &config.revision)?;
+    }
     Ok(config)
 }
 
@@ -204,7 +206,13 @@ fn hub_config(env: &dyn Fn(&str) -> Option<String>) -> HubConfig {
 /// Same sources and order as `hf-hub`: `HF_TOKEN`, the file at `HF_TOKEN_PATH`,
 /// then `<HF_HOME>/token`; `HF_HUB_DISABLE_IMPLICIT_TOKEN` turns all of them off.
 fn hub_token(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    if env("HF_HUB_DISABLE_IMPLICIT_TOKEN").is_some() {
+    let disabled = env("HF_HUB_DISABLE_IMPLICIT_TOKEN").is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if disabled {
         return None;
     }
     let read = |path: PathBuf| {
@@ -447,6 +455,33 @@ mod tests {
             ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1"),
         ];
         assert_eq!(hub(&disabled).token, None);
+        let not_disabled = [
+            ("HF_TOKEN", "from-env"),
+            ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "0"),
+        ];
+        assert_eq!(hub(&not_disabled).token.as_deref(), Some("from-env"));
+        let upper = [
+            ("HF_TOKEN", "from-env"),
+            ("HF_HUB_DISABLE_IMPLICIT_TOKEN", "TRUE"),
+        ];
+        assert_eq!(hub(&upper).token, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_revision_is_rejected_only_when_embeddings_are_enabled() {
+        let root = env::temp_dir().join(format!("graphmem-revision-config-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let config = |enabled: bool| {
+            fs::write(
+                root.join("config.toml"),
+                format!("[embedding]\nenabled = {enabled}\nrevision = '../x'\n"),
+            )
+            .unwrap();
+            embedding_config(&root, &ConfigOverrides::default())
+        };
+        assert!(config(false).is_ok());
+        assert!(config(true).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

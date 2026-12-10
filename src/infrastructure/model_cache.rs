@@ -29,7 +29,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 // ureq bounds the whole body transfer rather than idle time, so the ceiling
 // grows with the file size: a base plus the time the file takes at this rate.
 const BODY_BASE_TIMEOUT: Duration = Duration::from_secs(60);
-const BODY_MIN_BYTES_PER_SECOND: u64 = 256 * 1024;
+const BODY_MIN_BYTES_PER_SECOND: u64 = 64 * 1024;
 const BODY_UNKNOWN_SIZE: u64 = 256 * 1024 * 1024;
 const BODY_MAX_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_REDIRECTS: usize = 10;
@@ -118,14 +118,19 @@ impl ModelCache {
             self.model,
             self.revision.replace('/', "%2F"),
         );
-        let fetched = self.fetch(&origin)?;
+        let mut fetched = self.fetch(&origin)?;
+        let (_lock, waited) = self.lock_blob(&fetched.etag, filename)?;
+        let mut blob = self.repo_dir().join("blobs").join(&fetched.etag);
+        if waited && !blob.is_file() {
+            // The response sat idle while another process held the lock; start over.
+            fetched = self.fetch(&origin)?;
+            blob = self.repo_dir().join("blobs").join(&fetched.etag);
+        }
         let commit = if is_commit_hash(&self.revision) {
             self.revision.clone()
         } else {
             fetched.commit
         };
-        let _lock = self.lock_blob(&fetched.etag, filename)?;
-        let blob = self.repo_dir().join("blobs").join(&fetched.etag);
         // Another process may have finished this blob while we waited for the lock.
         if !blob.is_file() {
             create_parent(&blob)?;
@@ -141,7 +146,7 @@ impl ModelCache {
         Ok(snapshot)
     }
 
-    fn lock_blob(&self, etag: &str, filename: &str) -> Result<File, ModelCacheError> {
+    fn lock_blob(&self, etag: &str, filename: &str) -> Result<(File, bool), ModelCacheError> {
         let path = self
             .cache_dir
             .join(".locks")
@@ -153,15 +158,16 @@ impl ModelCache {
             .create(true)
             .truncate(false)
             .open(path)?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let waited = match lock.try_lock() {
+            Ok(()) => false,
             Err(TryLockError::WouldBlock) => {
                 tracing::info!("waiting for another gmem process to finish downloading {filename}");
                 lock.lock()?;
+                true
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-        Ok(lock)
+        };
+        Ok((lock, waited))
     }
 
     fn agent(&self) -> &ureq::Agent {
