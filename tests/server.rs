@@ -524,7 +524,7 @@ fn a_server_that_cannot_embed_falls_back_to_the_local_path() {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     assert_eq!(code(&home.gmem_with(&served, &["server", "start"])), 0);
-    std::thread::sleep(Duration::from_secs(2));
+    wait_until("the server has been idle for 2 s", || idle_secs(&home) >= 2);
 
     let output = search(&home, &envs);
 
@@ -547,7 +547,7 @@ fn graphmem_server_off_never_contacts_the_server() {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     assert_eq!(code(&home.gmem_with(&served, &["server", "start"])), 0);
-    std::thread::sleep(Duration::from_secs(2));
+    wait_until("the server has been idle for 2 s", || idle_secs(&home) >= 2);
 
     envs.push(("GRAPHMEM_SERVER".to_owned(), "off".to_owned()));
     let output = search(&home, &envs);
@@ -621,4 +621,74 @@ fn remember_and_search_give_the_same_answers_with_and_without_the_server() {
             .is_some(),
         "the server never embedded anything"
     );
+}
+
+/// A server that answers `hello` and then never answers `embed`.
+fn stalled_server(home: &Home, backend: &str) -> std::sync::mpsc::Receiver<()> {
+    use graphmem::infrastructure::server::{Hello, protocol};
+    use std::os::unix::net::UnixListener;
+
+    let config = embedding_config(&home.dir, &ConfigOverrides::default()).unwrap();
+    let listener = UnixListener::bind(home.paths().socket).unwrap();
+    let (asked, embeds) = std::sync::mpsc::channel();
+    let backend = backend.to_owned();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (config, backend, asked) = (config.clone(), backend.clone(), asked.clone());
+            thread::spawn(move || {
+                while let Ok(Some(frame)) = protocol::read_frame(&mut stream) {
+                    match protocol::parse_request(&frame).unwrap() {
+                        protocol::Request::Embed { .. } => {
+                            asked.send(()).unwrap();
+                            thread::sleep(Duration::from_secs(600));
+                        }
+                        _ => protocol::write_frame(
+                            &mut stream,
+                            &protocol::Response::Hello(Hello {
+                                protocol: PROTOCOL_VERSION,
+                                version: env!("CARGO_PKG_VERSION").to_owned(),
+                                pid: 0,
+                                model: config.model.clone(),
+                                revision: config.revision.clone(),
+                                backend: backend.clone(),
+                                dimensions: None,
+                                token_limit: None,
+                                uptime_secs: 0,
+                                idle_secs: 0,
+                            }),
+                        )
+                        .unwrap(),
+                    }
+                }
+            });
+        }
+    });
+    embeds
+}
+
+#[test]
+fn a_stalled_server_never_blocks_other_writers() {
+    let home = Home::new();
+    let embeds = stalled_server(&home, "cpu");
+    let mut envs = unavailable_model(&home);
+    envs.push(("GRAPHMEM_EMBEDDING_BACKEND".to_owned(), "cpu".to_owned()));
+    let mut stalled = Command::new(env!("CARGO_BIN_EXE_gmem"))
+        .args(["remember", "waits for the server"])
+        .env("GRAPHMEM_HOME", &home.dir)
+        .envs(envs.iter().map(|(name, value)| (name, value)))
+        .spawn()
+        .expect("gmem runs");
+    embeds
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the remember asked the server to embed");
+
+    let other = home.gmem_with(
+        &[("GRAPHMEM_EMBEDDINGS", "off")],
+        &["remember", "unrelated"],
+    );
+
+    stalled.kill().unwrap();
+    stalled.wait().unwrap();
+    assert_eq!(code(&other), 0, "{other:?}");
 }

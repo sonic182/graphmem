@@ -4,7 +4,7 @@ mod health;
 mod requests;
 mod scopes;
 
-use std::{collections::HashMap, path::Path};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
 use thiserror::Error;
 
@@ -246,6 +246,7 @@ impl MemoryService {
     /// same transaction. The model loads on first use; if it cannot load or
     /// embed, nothing is stored and the error is returned.
     pub fn remember(&mut self, request: RememberRequest) -> Result<MemoryWrite> {
+        self.discard_embedding_warnings();
         let scopes = self.write_scopes(&request.scopes)?;
         let Self {
             database,
@@ -257,26 +258,17 @@ impl MemoryService {
         let embedder = ensure_embedder(config, embedder, || {
             Embeddings::load(config, database.path())
         })?;
-        let revision = embedder.map(revision_key).unwrap_or_default();
-        let mut embed = |documents: &[&str]| -> std::result::Result<_, SemanticError> {
-            Ok(embedder.map_or(Ok(Vec::new()), |embedder| {
-                embedder.embed_documents(documents)
-            })?)
-        };
-        let sink = embedder.map(|embedder| VectorSink {
-            model: embedder.model_name(),
-            revision: &revision,
-            embed: &mut embed,
+        let stored = write_with_vectors(embedder, |sink| {
+            database.remember_with_graph_and_vectors(
+                &request.content,
+                &request.memory_type,
+                request.importance,
+                &scopes,
+                &request.entities,
+                &request.relations,
+                sink,
+            )
         });
-        let stored = database.remember_with_graph_and_vectors(
-            &request.content,
-            &request.memory_type,
-            request.importance,
-            &scopes,
-            &request.entities,
-            &request.relations,
-            sink,
-        );
         let warnings = self.take_embedding_warnings();
         let memory = stored?;
         Ok(MemoryWrite {
@@ -468,9 +460,16 @@ impl MemoryService {
             .unwrap_or_default()
     }
 
+    /// Drops notices from earlier operations that never reported them, so
+    /// they cannot show up in an unrelated result.
+    fn discard_embedding_warnings(&self) {
+        drop(self.take_embedding_warnings());
+    }
+
     /// Ranks memories for a query. Embedding problems that degrade the result
     /// (a model that cannot load, truncated input) come back as warnings.
     pub fn recall(&mut self, request: &RecallRequest) -> Result<RecallResults> {
+        self.discard_embedding_warnings();
         request.validate()?;
         let scopes = self.read_scopes(&request.scopes)?;
         let memory_type = request.memory_type.as_deref();
@@ -735,6 +734,7 @@ impl MemoryService {
         importance: Option<f64>,
         scopes: Option<&[String]>,
     ) -> Result<MemoryWrite> {
+        self.discard_embedding_warnings();
         let updated = self.apply_update(id, content, memory_type, importance, scopes);
         let warnings = self.take_embedding_warnings();
         let memory = updated?;
@@ -789,18 +789,10 @@ impl MemoryService {
         let embedder = ensure_embedder(config, embedder, || {
             Embeddings::load(config, database.path())
         })?;
-        let revision = embedder.map(revision_key).unwrap_or_default();
-        let mut embed = |documents: &[&str]| -> std::result::Result<_, SemanticError> {
-            Ok(embedder.map_or(Ok(Vec::new()), |embedder| {
-                embedder.embed_documents(documents)
-            })?)
-        };
-        let sink = embedder.map(|embedder| VectorSink {
-            model: embedder.model_name(),
-            revision: &revision,
-            embed: &mut embed,
-        });
-        if !database.update_memory_with_vector(id, &content, &memory_type, importance, sink)? {
+        let updated = write_with_vectors(embedder, |sink| {
+            database.update_memory_with_vector(id, &content, &memory_type, importance, sink)
+        })?;
+        if !updated {
             return Err(ApplicationError::NotFound("memory"));
         }
         database
@@ -920,6 +912,62 @@ impl MemoryService {
             None => Ok(self.database.create_entity(&kind, name, &canonical_name)?),
         }
     }
+}
+
+/// Runs a write that embeds inside its transaction without holding the
+/// database write lock while the model works: a first pass only records the
+/// documents the write asks for and rolls back, they are embedded, and the
+/// real pass is handed those vectors. A write that asks for none (such as a
+/// metadata-only update) finishes in the first pass.
+fn write_with_vectors<M: EmbeddingModel, T>(
+    embedder: Option<&M>,
+    mut write: impl FnMut(
+        Option<VectorSink<'_, SemanticError>>,
+    ) -> std::result::Result<T, SemanticError>,
+) -> std::result::Result<T, SemanticError> {
+    let Some(embedder) = embedder else {
+        return write(None);
+    };
+    let revision = revision_key(embedder);
+    let planned: RefCell<Option<Vec<String>>> = RefCell::new(None);
+    let mut plan = |documents: &[&str]| -> std::result::Result<Vec<Vec<f32>>, SemanticError> {
+        *planned.borrow_mut() = Some(documents.iter().map(|text| (*text).to_owned()).collect());
+        Err(EmbeddingError::EmptyEmbedding.into())
+    };
+    let first = write(Some(VectorSink {
+        model: embedder.model_name(),
+        revision: &revision,
+        embed: &mut plan,
+    }));
+    let Some(documents) = planned.take() else {
+        return first;
+    };
+    let texts: Vec<&str> = documents.iter().map(String::as_str).collect();
+    let vectors = embedder.embed_documents(&texts)?;
+    if vectors.len() != documents.len() {
+        return Err(EmbeddingError::VectorCount {
+            expected: documents.len(),
+            actual: vectors.len(),
+        }
+        .into());
+    }
+    let known: HashMap<String, Vec<f32>> = documents.into_iter().zip(vectors).collect();
+    // A document the first pass did not ask for means the store changed in
+    // between; embedding it here is slow but correct.
+    let mut replay = |wanted: &[&str]| -> std::result::Result<Vec<Vec<f32>>, SemanticError> {
+        wanted
+            .iter()
+            .map(|text| match known.get(*text) {
+                Some(vector) => Ok(vector.clone()),
+                None => Ok(embedder.embed_document(text)?),
+            })
+            .collect()
+    };
+    write(Some(VectorSink {
+        model: embedder.model_name(),
+        revision: &revision,
+        embed: &mut replay,
+    }))
 }
 
 #[derive(Debug, Error)]

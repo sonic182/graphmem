@@ -47,6 +47,9 @@ pub struct Hello {
     pub pid: u32,
     pub model: String,
     pub revision: String,
+    /// The configured backend (`auto`, `cpu`, `cuda`); empty from older servers.
+    #[serde(default)]
+    pub backend: String,
     /// `None` until the first `embed` has loaded the model.
     pub dimensions: Option<usize>,
     /// From the cached `config.json`; `None` while it is not cached.

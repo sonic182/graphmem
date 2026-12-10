@@ -3,8 +3,9 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    io,
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::infrastructure::{
@@ -28,12 +29,17 @@ const PROBE_TEXTS: usize = 16;
 /// Raw text bytes per request, far below the frame limit even after JSON escaping.
 const MAX_REQUEST_TEXT_BYTES: usize = 1024 * 1024;
 const BATCH_SIZE: usize = 16;
+/// How long a process that lost the server embeds in-process before it looks
+/// for the server again.
+const BACKOFF: Duration = Duration::from_secs(30);
 
 pub struct RemoteEmbedder {
     config: EmbeddingConfig,
     paths: ServerPaths,
     link: RefCell<Link>,
-    abandoned: Cell<bool>,
+    backoff: Duration,
+    skip_server_until: Cell<Option<Instant>>,
+    last_notice: RefCell<Option<String>>,
     local: OnceCell<Box<Embedder>>,
     notices: RefCell<Vec<String>>,
 }
@@ -42,7 +48,6 @@ pub struct RemoteEmbedder {
 struct Link {
     client: Option<Client<Stream>>,
     dimensions: Option<usize>,
-    connected_before: bool,
 }
 
 /// `GRAPHMEM_SERVER=off` keeps every command in-process; anything else lets a
@@ -70,7 +75,9 @@ impl RemoteEmbedder {
             config,
             paths,
             link: RefCell::default(),
-            abandoned: Cell::new(false),
+            backoff: BACKOFF,
+            skip_server_until: Cell::new(None),
+            last_notice: RefCell::default(),
             local: OnceCell::new(),
             notices: RefCell::default(),
         }
@@ -91,14 +98,30 @@ impl RemoteEmbedder {
                 .get()
                 .and_then(|local| local.take_truncation_warning()),
         );
+        let mut seen = Vec::new();
+        warnings.retain(|warning| {
+            let new = !seen.contains(warning);
+            seen.push(warning.clone());
+            new
+        });
         warnings
     }
 
+    fn server_is_skipped(&self) -> bool {
+        self.skip_server_until
+            .get()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     fn embed(&self, kind: TextKind, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
-        if !self.abandoned.get() {
+        if !self.server_is_skipped() {
             match self.embed_remote(kind, texts) {
-                Ok(vectors) => return Ok(vectors),
-                Err(error) => self.abandon(&error),
+                Ok(vectors) => {
+                    self.skip_server_until.set(None);
+                    self.last_notice.take();
+                    return Ok(vectors);
+                }
+                Err(error) => self.give_up_for_now(&error),
             }
         }
         let local = match self.local.get() {
@@ -114,16 +137,25 @@ impl RemoteEmbedder {
         }
     }
 
-    /// Stops using the server for the rest of the process. A server that was
-    /// never there is not worth a warning.
-    fn abandon(&self, error: &ServerError) {
-        self.abandoned.set(true);
-        if !self.link.borrow().connected_before && error.socket_is_dead() {
+    /// Embeds in-process until the back-off ends, then looks for the server
+    /// again. A server that is not there is not worth a warning, and a request
+    /// too large to send only costs this call its server.
+    fn give_up_for_now(&self, error: &ServerError) {
+        if matches!(error, ServerError::FrameTooLarge(_)) {
             return;
         }
-        self.notices.borrow_mut().push(format!(
-            "embedding server not used: {error}; embedding in-process instead"
-        ));
+        self.skip_server_until
+            .set(Some(Instant::now() + self.backoff));
+        if error.socket_is_dead() {
+            return;
+        }
+        let message = format!(
+            "embedding server not used: {}; embedding in-process instead",
+            describe(error)
+        );
+        if self.last_notice.replace(Some(message.clone())).as_ref() != Some(&message) {
+            self.notices.borrow_mut().push(message);
+        }
     }
 
     fn embed_remote(&self, kind: TextKind, texts: &[&str]) -> Result<Vec<Vec<f32>>, ServerError> {
@@ -185,7 +217,6 @@ impl RemoteEmbedder {
                 Some(client) => client,
                 None => {
                     let (client, dimensions) = self.open()?;
-                    link.connected_before = true;
                     link.dimensions = link.dimensions.or(dimensions);
                     link.client.insert(client)
                 }
@@ -210,7 +241,15 @@ impl RemoteEmbedder {
         let stream = transport::connect(&self.paths, Some(CONNECT_TIMEOUT))?;
         stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
         let mut client = Client::new(stream);
-        let hello = client.hello()?;
+        let hello = client.hello().map_err(|error| {
+            if error.server_is_gone() {
+                ServerError::Failed(
+                    "the server is busy: it closed the connection during the handshake".to_owned(),
+                )
+            } else {
+                error
+            }
+        })?;
         self.check(&hello)?;
         client.stream().set_read_timeout(Some(EMBED_TIMEOUT))?;
         client.stream().set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -230,6 +269,11 @@ impl RemoteEmbedder {
                 hello.version,
                 env!("CARGO_PKG_VERSION")
             )
+        } else if hello.backend != ours.backend {
+            format!(
+                "it uses the {} backend and this command uses {}",
+                hello.backend, ours.backend
+            )
         } else if (&hello.model, &hello.revision) != (&ours.model, &ours.revision) {
             format!(
                 "it serves {}@{} and this command is configured for {}@{}",
@@ -241,6 +285,20 @@ impl RemoteEmbedder {
         Err(ServerError::Failed(format!(
             "{reason}; run `gmem server restart` to make them match"
         )))
+    }
+}
+
+fn describe(error: &ServerError) -> String {
+    match error {
+        ServerError::Io(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            "timed out waiting for the embedding server".to_owned()
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -317,6 +375,7 @@ mod tests {
                                     pid: 0,
                                     model: model.clone(),
                                     revision: "main".to_owned(),
+                                    backend: "auto".to_owned(),
                                     dimensions: None,
                                     token_limit: None,
                                     uptime_secs: 0,
@@ -355,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn batches_reconnect_after_a_hang_up_and_fall_back_when_the_server_is_gone() {
+    fn batches_reconnect_after_a_hang_up_and_a_lost_server_is_found_again_after_the_back_off() {
         let dir = test_dir("a");
         let paths = ServerPaths::new(&dir);
         let batches = fake_server(&paths, "test/model");
@@ -372,13 +431,37 @@ mod tests {
         assert_eq!(*batches.lock().unwrap(), [PROBE_TEXTS, 256, 256, 72]);
         assert_eq!(remote.take_warnings(), ["truncated"]);
 
+        let oversized = "x".repeat(9 * 1024 * 1024);
+        let error = remote.embed_document(&oversized).unwrap_err();
+        assert!(matches!(error, EmbeddingError::Cache(_)), "{error}");
+        assert!(remote.take_warnings().is_empty());
+        remote.embed_query("x").unwrap();
+        remote.take_warnings();
+
         fs::remove_file(&paths.socket).unwrap();
         let error = remote.embed_query("x").unwrap_err();
         assert!(matches!(error, EmbeddingError::Cache(_)), "{error}");
-        let warnings = remote.take_warnings();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].starts_with("embedding server not used"));
+        assert!(
+            remote.take_warnings().is_empty(),
+            "a server that is gone is not worth a warning"
+        );
+
+        let restarted = fake_server(&paths, "test/model");
+        assert!(remote.embed_query("x").is_err());
+        assert!(restarted.lock().unwrap().is_empty(), "backing off");
+        remote.skip_server_until.set(None);
+        remote.embed_query("x").unwrap();
+        assert_eq!(*restarted.lock().unwrap(), [1]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeouts_are_described_plainly() {
+        let timeout = ServerError::Io(io::ErrorKind::WouldBlock.into());
+        assert_eq!(
+            describe(&timeout),
+            "timed out waiting for the embedding server"
+        );
     }
 
     #[test]

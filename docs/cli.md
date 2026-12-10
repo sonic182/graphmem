@@ -413,22 +413,34 @@ supported setting.
 
 A command uses the server only when `server.sock` exists in `$GRAPHMEM_HOME`,
 embeddings are enabled, and the server's `hello` matches this binary: the same
-protocol, gmem version, model and revision. Otherwise it loads the model
-in-process, and the results are the same either way (vectors travel as JSON
-that round-trips `f32` exactly, and the server runs the same embedder). No
-socket, or a stale one, means the in-process path without any message.
+protocol, gmem version, backend (`cpu`, `cuda` or `auto`), model and revision.
+Otherwise it loads the model in-process. Vectors travel as JSON that round-trips
+`f32` exactly and the server runs the same embedder, so with matching settings
+the results are the same either way; settings that are not compared still
+belong to whoever computes the vectors, and with a server the server's batch
+size applies (`--embedding-batch-size` and `GRAPHMEM_EMBEDDING_BATCH_SIZE` are
+ignored by the client). No socket, or a stale one, means the in-process path
+without any message.
 
-- **Mismatch** (another model, revision or gmem version): the command embeds
-  in-process and prints one warning naming both models and suggesting
+`remember` and `update` embed before they open their database transaction, so
+a slow or stalled server never holds the database write lock.
+
+- **Mismatch** (another backend, model, revision or gmem version): the command
+  embeds in-process and prints one warning naming both sides and suggesting
   `gmem server restart`.
 - **Lost server** (it hung up, exited or timed out after being used): the
   request is retried once on a new connection, which is checked again with
-  `hello`; if that fails too, the command embeds in-process for the rest of the
-  process and prints one warning. Idle connections are closed by the server
-  after 5 seconds, so a long-lived process reconnects transparently.
+  `hello`. A server that is gone (no socket, or refusing) is silent; any other
+  failure prints one warning.
 - **Server-side embed error** (model not cached, server busy, embeddings
-  disabled in its configuration): same fallback and warning; the in-process
-  model then fails or succeeds exactly as it would without a server.
+  disabled in its configuration): one warning; the in-process model then fails
+  or succeeds exactly as it would without a server.
+- A request too large for one frame is embedded in-process for that call only.
+
+After any of these a long-lived process (the TUI, `gmem mcp`) embeds in-process
+for 30 seconds and then looks for the server again, so a server that idle-exited
+or was restarted is picked up without restarting the process. An identical
+warning is printed once until the server works again.
 
 Warnings appear on stderr (and in the `warnings` array of `--format json`
 results) for the commands that report warnings: `remember`, `update` and
@@ -445,7 +457,7 @@ length and a JSON document, at most 8 MiB in either direction. Requests carry
 
 | Request | Response |
 | --- | --- |
-| `{"op":"hello"}` | `{"type":"hello","protocol","version","pid","model","revision","dimensions","token_limit","uptime_secs","idle_secs"}` |
+| `{"op":"hello"}` | `{"type":"hello","protocol","version","pid","model","revision","backend","dimensions","token_limit","uptime_secs","idle_secs"}` |
 | `{"op":"embed","kind":"query"\|"document","texts":[...]}` | `{"type":"embedded","vectors":[[...]],"warnings":[...]}` |
 | `{"op":"ping"}` | `{"type":"pong"}` |
 | `{"op":"shutdown"}` | `{"type":"shutting_down"}` |

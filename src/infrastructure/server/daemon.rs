@@ -97,6 +97,7 @@ impl State {
             pid: std::process::id(),
             model: self.config.model.clone(),
             revision: self.config.revision.clone(),
+            backend: self.config.backend.clone(),
             dimensions: Some(self.dimensions.load(Ordering::Relaxed)).filter(|&count| count > 0),
             token_limit: cached_token_limit(&self.config),
             uptime_secs: self.started.elapsed().as_secs(),
