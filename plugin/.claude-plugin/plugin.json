@@ -1,6 +1,6 @@
 {
   "name": "graphmem",
-  "version": "0.18.0",
+  "version": "0.19.0-beta.1",
   "description": "Durable project memory for coding agents. Recall and store engineering knowledge with the local gmem CLI.",
   "author": {
     "name": "Graphmem",

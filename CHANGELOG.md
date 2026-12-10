@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0-beta.1] - 2026-12-10
+
+This is a prerelease: it is published as a GitHub prerelease and is not the
+latest release. `gmem` is now CLI-only (the MCP server is removed), the
+release binary is smaller (about 31 MiB with the `code` feature), and an
+optional embedding server (`gmem server`) keeps the model loaded between
+commands.
+
 ### Added
 
 - `gmem server start|stop|restart|status|run`: an optional resident process
@@ -553,7 +561,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Versions up to 0.1.1 predate this changelog; see the commit history for their
 contents.
 
-[unreleased]: https://github.com/sonic182/graphmem/compare/0.18.0...HEAD
+[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.1...HEAD
+[0.19.0-beta.1]: https://github.com/sonic182/graphmem/compare/0.18.0...0.19.0-beta.1
 [0.18.0]: https://github.com/sonic182/graphmem/compare/0.17.0...0.18.0
 [0.17.0]: https://github.com/sonic182/graphmem/compare/0.16.0...0.17.0
 [0.16.0]: https://github.com/sonic182/graphmem/compare/0.15.2...0.16.0
