@@ -65,7 +65,7 @@ List memories, newest first, no ranking.
 | Flag | Default |
 | --- | --- |
 | `--scope <scope>` (repeatable) | current repository + `global` |
-| `--limit <n>` | `50` |
+| `--limit <n>` | `50` (1-100) |
 | `--offset <n>` | `0` |
 
 Explicit scopes select those projects plus `global`, without adding the current
@@ -116,7 +116,7 @@ log that [`gmem health`](#gmem-health) reads.
 | Flag | Default | Notes |
 | --- | --- | --- |
 | `--scope <scope>` (repeatable) | current repository + `global` | Explicit scopes replace the project selection, but still include `global`. Reads do not change the destination of later writes. |
-| `--limit <n>` | `10` | |
+| `--limit <n>` | `10` | 1-100 |
 
 Output: one line per result, tab-separated `score`, `id`, `memory_type`,
 `content`.

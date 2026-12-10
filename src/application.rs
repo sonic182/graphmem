@@ -1,6 +1,7 @@
 #[cfg(feature = "code")]
 pub mod code;
 mod health;
+mod requests;
 mod scopes;
 
 use std::{collections::HashMap, path::Path};
@@ -8,6 +9,12 @@ use std::{collections::HashMap, path::Path};
 use thiserror::Error;
 
 pub use health::{HealthOptions, HealthReport, StaleMemory, TypeHealth};
+pub use requests::{
+    DEFAULT_GRAPH_DEPTH, DEFAULT_GRAPH_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_RECALL_LIMIT,
+    GraphRequest, ListRequest, MAX_GRAPH_DEPTH, MAX_GRAPH_LIMIT, MAX_LIST_LIMIT, MAX_RECALL_LIMIT,
+    RecallRequest,
+};
+pub use scopes::{ScopeEntry, ScopeListing};
 
 use crate::{
     Database, Edge, Entity, EntityReference, GraphDirection, GraphPath, Memory, Relation, Scope,
@@ -44,6 +51,8 @@ pub enum ApplicationError {
     EmbeddingsDisabled,
     #[error("embeddings are disabled; tokens are counted with the active embedding model")]
     TokensUnavailable,
+    #[error("{0}")]
+    InvalidRequest(String),
     #[error("scope must be global or repo:/absolute/path")]
     InvalidScope,
     #[error("cannot write to scope {scope}; writable scopes are {current} and global")]
@@ -62,6 +71,7 @@ pub struct RememberRequest {
     pub relations: Vec<Relation>,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MemoryDetails {
     pub memory: Memory,
     pub scopes: Vec<Scope>,
@@ -77,24 +87,34 @@ pub struct RelateRequest {
     pub metadata: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct RelationDetails {
     pub source: Entity,
     pub edge: Edge,
     pub target: Entity,
 }
 
-pub struct GraphRequest {
-    pub entity: EntityReference,
-    pub direction: GraphDirection,
-    pub max_depth: usize,
-    pub limit: usize,
+/// What a write stored, with the scopes it landed in and any embedding warnings.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MemoryWrite {
+    pub memory: Memory,
+    pub scopes: Vec<Scope>,
+    pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RecallResults {
+    pub results: Vec<SearchResult>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct GraphDetails {
     pub entity: Entity,
     pub paths: Vec<GraphPath>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ReembedStats {
     pub memories: usize,
     pub entities: usize,
@@ -179,7 +199,7 @@ impl MemoryService {
     /// Stores a memory and, when embeddings are enabled, its vectors in the
     /// same transaction. The model loads on first use; if it cannot load or
     /// embed, nothing is stored and the error is returned.
-    pub fn remember(&mut self, request: RememberRequest) -> Result<Memory> {
+    pub fn remember(&mut self, request: RememberRequest) -> Result<MemoryWrite> {
         let scopes = self.write_scopes(&request.scopes)?;
         let Self {
             database,
@@ -200,7 +220,7 @@ impl MemoryService {
             revision: &revision,
             embed: &mut embed,
         });
-        Ok(database.remember_with_graph_and_vectors(
+        let stored = database.remember_with_graph_and_vectors(
             &request.content,
             &request.memory_type,
             request.importance,
@@ -208,14 +228,25 @@ impl MemoryService {
             &request.entities,
             &request.relations,
             sink,
-        )?)
+        );
+        let warnings = self.take_embedding_warning().into_iter().collect();
+        let memory = stored?;
+        Ok(MemoryWrite {
+            scopes: self.database.list_memory_scopes(memory.id)?,
+            memory,
+            warnings,
+        })
     }
 
-    pub fn list(&self, scope: Option<&str>, limit: usize) -> Result<Vec<Memory>> {
-        let scopes = scope
-            .map(|scope| vec![scope.to_owned()])
-            .unwrap_or_default();
-        self.list_selected(&scopes, limit)
+    /// List the selected scopes plus global, newest first, after validating the request.
+    pub fn list(&self, request: &ListRequest) -> Result<Vec<Memory>> {
+        request.validate()?;
+        self.list_page(
+            &request.scopes,
+            request.memory_type.as_deref(),
+            request.limit,
+            request.offset,
+        )
     }
 
     /// List the selected scopes plus global, newest first; default to the current scope.
@@ -359,44 +390,28 @@ impl MemoryService {
             .and_then(Embedder::take_truncation_warning)
     }
 
-    pub fn search(
-        &mut self,
-        query: &str,
-        scope: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<SearchResult>> {
-        let scopes = scope
-            .map(|scope| vec![scope.to_owned()])
-            .unwrap_or_default();
-        let scopes = self.read_scopes(&scopes)?;
-        let results = self.search_with_scopes(query, Some(&scopes), limit, None)?;
-        self.record_search_accesses(query, &scopes, limit, results)
-    }
-
-    pub fn search_scopes(
-        &mut self,
-        query: &str,
-        scopes: &[String],
-        limit: usize,
-    ) -> Result<Vec<SearchResult>> {
-        self.search_scopes_with_embeddings(query, scopes, limit, true, None)
-    }
-
-    pub fn search_scopes_with_embeddings(
-        &mut self,
-        query: &str,
-        scopes: &[String],
-        limit: usize,
-        use_embeddings: bool,
-        memory_type: Option<&str>,
-    ) -> Result<Vec<SearchResult>> {
-        let scopes = self.read_scopes(scopes)?;
-        let results = if use_embeddings {
-            self.search_with_scopes(query, Some(&scopes), limit, memory_type)
+    /// Ranks memories for a query. Embedding problems that degrade the result
+    /// (a model that cannot load, truncated input) come back as warnings.
+    pub fn recall(&mut self, request: &RecallRequest) -> Result<RecallResults> {
+        request.validate()?;
+        let scopes = self.read_scopes(&request.scopes)?;
+        let memory_type = request.memory_type.as_deref();
+        let mut warnings = Vec::new();
+        let found = if request.use_embeddings {
+            self.search_with_scopes(
+                &request.query,
+                Some(&scopes),
+                request.limit,
+                memory_type,
+                &mut warnings,
+            )
         } else {
-            self.lexical_search(query, Some(&scopes), limit, memory_type)
-        }?;
-        self.record_search_accesses(query, &scopes, limit, results)
+            self.lexical_search(&request.query, Some(&scopes), request.limit, memory_type)
+        };
+        warnings.extend(self.take_embedding_warning());
+        let results =
+            self.record_search_accesses(&request.query, &scopes, request.limit, found?)?;
+        Ok(RecallResults { results, warnings })
     }
 
     fn record_search_accesses(
@@ -434,13 +449,16 @@ impl MemoryService {
         scopes: Option<&[String]>,
         limit: usize,
         memory_type: Option<&str>,
+        warnings: &mut Vec<String>,
     ) -> Result<Vec<SearchResult>> {
         match self.semantic_search(query, scopes, limit, memory_type) {
             Ok(Some(results)) => Ok(results),
             Ok(None) => self.lexical_search(query, scopes, limit, memory_type),
             Err(SemanticError::Embedding(error)) => {
                 tracing::warn!(%error, "embedding unavailable; using lexical recall");
-                eprintln!("embedding unavailable; using lexical recall: {error}");
+                warnings.push(format!(
+                    "embedding unavailable; using lexical recall: {error}"
+                ));
                 self.lexical_search(query, scopes, limit, memory_type)
             }
             Err(SemanticError::Storage(error)) => Err(error.into()),
@@ -636,6 +654,24 @@ impl MemoryService {
         memory_type: Option<String>,
         importance: Option<f64>,
         scopes: Option<&[String]>,
+    ) -> Result<MemoryWrite> {
+        let updated = self.apply_update(id, content, memory_type, importance, scopes);
+        let warnings = self.take_embedding_warning().into_iter().collect();
+        let memory = updated?;
+        Ok(MemoryWrite {
+            scopes: self.database.list_memory_scopes(id)?,
+            memory,
+            warnings,
+        })
+    }
+
+    fn apply_update(
+        &mut self,
+        id: i64,
+        content: Option<String>,
+        memory_type: Option<String>,
+        importance: Option<f64>,
+        scopes: Option<&[String]>,
     ) -> Result<Memory> {
         self.ensure_writable_memory(id, scopes)?;
         let current = self
@@ -755,6 +791,7 @@ impl MemoryService {
     }
 
     pub fn graph(&self, request: GraphRequest) -> Result<GraphDetails> {
+        request.validate()?;
         let entity = self.find_entity(request.entity)?;
         Ok(GraphDetails {
             paths: self.database.graph_paths(
@@ -1162,8 +1199,8 @@ mod tests {
     };
 
     use super::{
-        MemoryService, SemanticError, ensure_embedder, fill_missing_vectors, revision_key,
-        semantic_results,
+        MemoryService, RecallRequest, SemanticError, ensure_embedder, fill_missing_vectors,
+        revision_key, semantic_results,
     };
 
     /// Counts `embed_documents` calls; vectors come from `FakeEmbedder`.
@@ -1403,7 +1440,8 @@ mod tests {
                 Some(0.9),
                 None,
             )
-            .expect("a metadata-only update does not need the model");
+            .expect("a metadata-only update does not need the model")
+            .memory;
 
         assert_eq!(updated.content, "retry the upload");
         assert_eq!(updated.memory_type, "decision");
@@ -1634,18 +1672,70 @@ mod tests {
             )
             .expect("memory is stored");
 
-        let results = service
-            .search_scopes_with_embeddings(
-                "lexical comparison needle",
-                &["global".to_owned()],
-                10,
-                false,
-                None,
-            )
+        let recalled = service
+            .recall(&RecallRequest {
+                scopes: vec!["global".to_owned()],
+                use_embeddings: false,
+                ..RecallRequest::new("lexical comparison needle")
+            })
             .expect("lexical recall succeeds");
 
-        assert_eq!(results.len(), 1);
+        assert_eq!(recalled.results.len(), 1);
+        assert!(recalled.warnings.is_empty());
         assert!(service.embedder.is_none());
+        drop(service);
+        fs::remove_dir_all(root).expect("test data directory is removed");
+    }
+
+    #[test]
+    fn a_model_that_cannot_load_falls_back_to_lexical_recall_with_a_warning() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is valid")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "graphmem-fallback-warning-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut service = MemoryService {
+            database: Database::open(&root.join("memory.sqlite")).expect("database opens"),
+            retrieval_config: RetrievalConfig::default(),
+            default_scope: "global".to_owned(),
+            access_source: AccessSource::default(),
+            embedding_config: EmbeddingConfig {
+                enabled: true,
+                model: "missing-model".to_owned(),
+                revision: "main".to_owned(),
+                cache_dir: root.join("models"),
+                backend: "unsupported".to_owned(),
+                batch_size: None,
+                hub: Default::default(),
+            },
+            embedder: None,
+        };
+        service
+            .database
+            .remember_with_graph(
+                "fallback needle",
+                "test",
+                0.0,
+                &["global".to_owned()],
+                &[],
+                &[],
+            )
+            .expect("memory is stored");
+
+        let recalled = service
+            .recall(&RecallRequest::new("fallback needle"))
+            .expect("recall falls back to lexical ranking");
+
+        assert_eq!(recalled.results.len(), 1);
+        assert_eq!(
+            recalled.warnings,
+            [
+                "embedding unavailable; using lexical recall: unsupported embedding backend: unsupported"
+            ]
+        );
         drop(service);
         fs::remove_dir_all(root).expect("test data directory is removed");
     }

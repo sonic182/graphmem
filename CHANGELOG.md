@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `gmem list` and `gmem search` now reject a `--limit` outside 1 to 100, as
+  `gmem graph` already did. `gmem remember` now also prints embedding
+  truncation warnings on stderr.
 - Model files are now downloaded by a small built-in client (`ureq` with
   rustls on `ring`, trusting the operating system's certificate store)
   instead of `hf-hub`, which drops about 175 crates (including `tokio`,

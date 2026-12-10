@@ -24,7 +24,11 @@ use crate::{
 
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const WRITE_BATCH: usize = 256;
+
+pub const DEFAULT_FIND_LIMIT: usize = 20;
 pub const MAX_FIND_LIMIT: usize = 100;
+/// Page size meaning "everything", for callers that print whole outlines and diffs.
+pub const UNLIMITED: usize = usize::MAX;
 
 pub struct CodeService {
     index: CodeIndex,

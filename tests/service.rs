@@ -7,7 +7,9 @@ use std::{
 
 use graphmem::{
     EntityReference, GraphDirection, Memory,
-    application::{GraphRequest, MemoryService, RelateRequest, RememberRequest},
+    application::{
+        GraphRequest, ListRequest, MemoryService, RecallRequest, RelateRequest, RememberRequest,
+    },
     infrastructure::config::ConfigOverrides,
 };
 
@@ -61,6 +63,7 @@ fn remember(
             relations: Vec::new(),
         })
         .expect("memory is stored")
+        .memory
 }
 
 fn entity(kind: &str, name: &str) -> EntityReference {
@@ -81,14 +84,24 @@ fn relate(service: &mut MemoryService, source: (&str, &str), relation: &str, tar
         .expect("relation is stored");
 }
 
+fn scope_names(scopes: &[graphmem::Scope]) -> Vec<String> {
+    scopes.iter().map(|scope| scope.name.clone()).collect()
+}
+
 fn global() -> Vec<String> {
     vec![GLOBAL.to_owned()]
 }
 
 fn lexical_ids(service: &mut MemoryService, query: &str, memory_type: Option<&str>) -> Vec<i64> {
     service
-        .search_scopes_with_embeddings(query, &global(), 10, false, memory_type)
+        .recall(&RecallRequest {
+            scopes: global(),
+            memory_type: memory_type.map(str::to_owned),
+            use_embeddings: false,
+            ..RecallRequest::new(query)
+        })
         .expect("search runs")
+        .results
         .into_iter()
         .map(|result| result.memory.id)
         .collect()
@@ -132,14 +145,16 @@ fn update_revises_a_memory_in_place_and_stats_do_not_mutate() {
             None,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .memory;
     assert_eq!(updated.id, memory.id);
     assert_eq!(updated.content, "deploy from tags, not the release branch");
     assert_eq!(updated.memory_type, "decision");
 
     let importance_only = service
         .update(memory.id, None, None, Some(0.8), None)
-        .unwrap();
+        .unwrap()
+        .memory;
     assert_eq!(importance_only.content, updated.content);
     assert_eq!(importance_only.memory_type, "decision");
     assert_eq!(importance_only.importance, 0.8);
@@ -256,10 +271,9 @@ fn graph_keeps_alternative_simple_paths() {
     }
     let graph = service
         .graph(GraphRequest {
-            entity: entity("node", "root"),
             direction: GraphDirection::Outgoing,
             max_depth: 2,
-            limit: 25,
+            ..GraphRequest::new(entity("node", "root"))
         })
         .unwrap();
     let mut via: Vec<_> = graph
@@ -270,4 +284,108 @@ fn graph_keeps_alternative_simple_paths() {
         .collect();
     via.sort();
     assert_eq!(via, ["left", "right"]);
+}
+
+#[test]
+fn writes_report_what_was_stored_and_reads_return_it_unchanged() {
+    let mut store = open();
+    let service = &mut store.service;
+    let stored = service
+        .remember(RememberRequest {
+            content: "release from tags".to_owned(),
+            memory_type: "decision".to_owned(),
+            importance: 0.4,
+            scopes: global(),
+            entities: Vec::new(),
+            relations: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(scope_names(&stored.scopes), global());
+    assert!(stored.warnings.is_empty());
+
+    let shown = service.show(stored.memory.id, None).unwrap();
+    assert_eq!(shown.memory, stored.memory);
+
+    let updated = service
+        .update(stored.memory.id, None, None, Some(0.9), None)
+        .unwrap();
+    assert_eq!(updated.scopes, stored.scopes);
+    assert_eq!(updated.scopes, shown.scopes);
+    assert_eq!(
+        service.show(stored.memory.id, None).unwrap().memory,
+        updated.memory
+    );
+
+    let listed = service
+        .list(&ListRequest {
+            scopes: global(),
+            ..ListRequest::default()
+        })
+        .unwrap();
+    assert_eq!(listed, std::slice::from_ref(&updated.memory));
+
+    let json = serde_json::to_value(&updated).unwrap();
+    assert_eq!(json["memory"]["id"], stored.memory.id);
+    assert_eq!(json["scopes"][0]["name"], GLOBAL);
+    assert_eq!(json["scopes"], serde_json::to_value(&shown.scopes).unwrap());
+    let graph_direction = serde_json::to_value(GraphDirection::Outgoing).unwrap();
+    assert_eq!(graph_direction, GraphDirection::Outgoing.to_string());
+}
+
+#[test]
+fn invalid_requests_are_rejected_in_the_application_layer() {
+    let mut store = open();
+    let service = &mut store.service;
+    let entity = entity("node", "root");
+    let graph = |max_depth, limit| GraphRequest {
+        max_depth,
+        limit,
+        ..GraphRequest::new(entity.clone())
+    };
+    assert_eq!(
+        service.graph(graph(4, 25)).unwrap_err().to_string(),
+        "max_depth must be between 1 and 3"
+    );
+    assert_eq!(
+        service.graph(graph(1, 101)).unwrap_err().to_string(),
+        "limit must be between 1 and 100"
+    );
+    let list = ListRequest {
+        limit: 0,
+        ..ListRequest::default()
+    };
+    assert!(service.list(&list).is_err());
+    let recall = RecallRequest {
+        limit: 101,
+        ..RecallRequest::new("anything")
+    };
+    assert!(service.recall(&recall).is_err());
+}
+
+#[test]
+fn scope_listing_marks_the_current_scope_and_write_access() {
+    let mut store = open();
+    let current = store.service.default_scope().to_owned();
+    remember(&mut store.service, "global note", "fact", 0.0);
+    let foreign = "repo:/nonexistent/foreign/.git";
+    graphmem::Database::open(store.service.database_path())
+        .unwrap()
+        .remember_with_graph("foreign note", "fact", 0.0, &[foreign.to_owned()], &[], &[])
+        .unwrap();
+
+    let listing = store.service.scope_listing().unwrap();
+    assert_eq!(listing.current_scope, current);
+    let flags: Vec<_> = listing
+        .scopes
+        .iter()
+        .map(|scope| (scope.name.as_str(), scope.is_current, scope.writable))
+        .collect();
+    let mut expected = vec![
+        (GLOBAL, current == GLOBAL, true),
+        (foreign, false, false),
+        (current.as_str(), true, true),
+    ];
+    expected.sort();
+    expected.dedup();
+    assert_eq!(flags, expected);
 }
