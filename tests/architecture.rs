@@ -18,6 +18,7 @@ fn rust_files(path: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+// A heuristic: strings and `//` comments are stripped naively, not parsed.
 fn is_identifier_char(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }

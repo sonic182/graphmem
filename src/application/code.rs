@@ -27,10 +27,6 @@ const WRITE_BATCH: usize = 256;
 
 pub const DEFAULT_FIND_LIMIT: usize = 20;
 pub const MAX_FIND_LIMIT: usize = 100;
-pub const DEFAULT_OUTLINE_LIMIT: usize = 200;
-pub const MAX_OUTLINE_LIMIT: usize = 500;
-pub const DEFAULT_DIFF_LIMIT: usize = 200;
-pub const MAX_DIFF_LIMIT: usize = 1000;
 /// Page size meaning "everything", for callers that print whole outlines and diffs.
 pub const UNLIMITED: usize = usize::MAX;
 

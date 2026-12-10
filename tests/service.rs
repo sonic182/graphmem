@@ -84,6 +84,10 @@ fn relate(service: &mut MemoryService, source: (&str, &str), relation: &str, tar
         .expect("relation is stored");
 }
 
+fn scope_names(scopes: &[graphmem::Scope]) -> Vec<String> {
+    scopes.iter().map(|scope| scope.name.clone()).collect()
+}
+
 fn global() -> Vec<String> {
     vec![GLOBAL.to_owned()]
 }
@@ -296,7 +300,7 @@ fn writes_report_what_was_stored_and_reads_return_it_unchanged() {
             relations: Vec::new(),
         })
         .unwrap();
-    assert_eq!(stored.scopes, global());
+    assert_eq!(scope_names(&stored.scopes), global());
     assert!(stored.warnings.is_empty());
 
     let shown = service.show(stored.memory.id, None).unwrap();
@@ -305,7 +309,8 @@ fn writes_report_what_was_stored_and_reads_return_it_unchanged() {
     let updated = service
         .update(stored.memory.id, None, None, Some(0.9), None)
         .unwrap();
-    assert_eq!(updated.scopes, global());
+    assert_eq!(updated.scopes, stored.scopes);
+    assert_eq!(updated.scopes, shown.scopes);
     assert_eq!(
         service.show(stored.memory.id, None).unwrap().memory,
         updated.memory
@@ -321,7 +326,10 @@ fn writes_report_what_was_stored_and_reads_return_it_unchanged() {
 
     let json = serde_json::to_value(&updated).unwrap();
     assert_eq!(json["memory"]["id"], stored.memory.id);
-    assert_eq!(json["scopes"][0], GLOBAL);
+    assert_eq!(json["scopes"][0]["name"], GLOBAL);
+    assert_eq!(json["scopes"], serde_json::to_value(&shown.scopes).unwrap());
+    let graph_direction = serde_json::to_value(GraphDirection::Outgoing).unwrap();
+    assert_eq!(graph_direction, GraphDirection::Outgoing.to_string());
 }
 
 #[test]

@@ -98,7 +98,7 @@ pub struct RelationDetails {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MemoryWrite {
     pub memory: Memory,
-    pub scopes: Vec<String>,
+    pub scopes: Vec<Scope>,
     pub warnings: Vec<String>,
 }
 
@@ -230,9 +230,10 @@ impl MemoryService {
             sink,
         );
         let warnings = self.take_embedding_warning().into_iter().collect();
+        let memory = stored?;
         Ok(MemoryWrite {
-            memory: stored?,
-            scopes,
+            scopes: self.database.list_memory_scopes(memory.id)?,
+            memory,
             warnings,
         })
     }
@@ -657,15 +658,9 @@ impl MemoryService {
         let updated = self.apply_update(id, content, memory_type, importance, scopes);
         let warnings = self.take_embedding_warning().into_iter().collect();
         let memory = updated?;
-        let scopes = self
-            .database
-            .list_memory_scopes(id)?
-            .into_iter()
-            .map(|scope| scope.name)
-            .collect();
         Ok(MemoryWrite {
+            scopes: self.database.list_memory_scopes(id)?,
             memory,
-            scopes,
             warnings,
         })
     }
@@ -1688,6 +1683,59 @@ mod tests {
         assert_eq!(recalled.results.len(), 1);
         assert!(recalled.warnings.is_empty());
         assert!(service.embedder.is_none());
+        drop(service);
+        fs::remove_dir_all(root).expect("test data directory is removed");
+    }
+
+    #[test]
+    fn a_model_that_cannot_load_falls_back_to_lexical_recall_with_a_warning() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is valid")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "graphmem-fallback-warning-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut service = MemoryService {
+            database: Database::open(&root.join("memory.sqlite")).expect("database opens"),
+            retrieval_config: RetrievalConfig::default(),
+            default_scope: "global".to_owned(),
+            access_source: AccessSource::default(),
+            embedding_config: EmbeddingConfig {
+                enabled: true,
+                model: "missing-model".to_owned(),
+                revision: "main".to_owned(),
+                cache_dir: root.join("models"),
+                backend: "unsupported".to_owned(),
+                batch_size: None,
+                hub: Default::default(),
+            },
+            embedder: None,
+        };
+        service
+            .database
+            .remember_with_graph(
+                "fallback needle",
+                "test",
+                0.0,
+                &["global".to_owned()],
+                &[],
+                &[],
+            )
+            .expect("memory is stored");
+
+        let recalled = service
+            .recall(&RecallRequest::new("fallback needle"))
+            .expect("recall falls back to lexical ranking");
+
+        assert_eq!(recalled.results.len(), 1);
+        assert_eq!(
+            recalled.warnings,
+            [
+                "embedding unavailable; using lexical recall: unsupported embedding backend: unsupported"
+            ]
+        );
         drop(service);
         fs::remove_dir_all(root).expect("test data directory is removed");
     }

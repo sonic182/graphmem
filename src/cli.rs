@@ -219,13 +219,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             println!("remembered: {}", memory.memory.id);
         }
         Command::List(args) => {
-            let service = MemoryService::open_default(overrides)?;
-            print_memories(service.list(&ListRequest {
+            let request = ListRequest {
                 scopes: args.scopes,
                 limit: args.limit,
                 offset: args.offset,
                 ..ListRequest::default()
-            })?);
+            };
+            request.validate()?;
+            let service = MemoryService::open_default(overrides)?;
+            print_memories(service.list(&request)?);
         }
         Command::Show(args) => {
             let mut service = MemoryService::open_default(overrides)?;
@@ -253,12 +255,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         Command::Search(args) => {
-            let mut service = MemoryService::open_default(overrides)?;
-            let recalled = service.recall(&RecallRequest {
+            let request = RecallRequest {
                 scopes: args.scopes,
                 limit: args.limit,
                 ..RecallRequest::new(args.query)
-            })?;
+            };
+            request.validate()?;
+            let mut service = MemoryService::open_default(overrides)?;
+            let recalled = service.recall(&request)?;
             print_warnings(&recalled.warnings);
             print_search_results(recalled.results);
         }
@@ -267,8 +271,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .direction
                 .parse::<GraphDirection>()
                 .map_err(std::io::Error::other)?;
-            let service = MemoryService::open_default(overrides)?;
-            let details = service.graph(GraphRequest {
+            let request = GraphRequest {
                 direction,
                 max_depth: args.max_depth,
                 limit: args.limit,
@@ -276,7 +279,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     kind: args.kind,
                     name: args.name,
                 })
-            })?;
+            };
+            request.validate()?;
+            let service = MemoryService::open_default(overrides)?;
+            let details = service.graph(request)?;
             print_graph_details(details);
         }
         Command::Forget { id } => {

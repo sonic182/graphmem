@@ -59,8 +59,7 @@ pub struct Relation {
     pub metadata: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphDirection {
     Incoming,
     Outgoing,
@@ -74,6 +73,12 @@ impl GraphDirection {
             Self::Outgoing => "outgoing",
             Self::Both => "both",
         }
+    }
+}
+
+impl serde::Serialize for GraphDirection {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
