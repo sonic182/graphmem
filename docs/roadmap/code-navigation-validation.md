@@ -1,5 +1,7 @@
 # Real-repository code navigation validation
 
+> Historical snapshot taken when `gmem` was an MCP server; the code tools are now `gmem code ...` ([docs/cli.md](../cli.md)).
+
 ## Snapshot
 
 Checked on **2026-10-02**, using `./target/release/gmem` (`gmem 0.8.0`)

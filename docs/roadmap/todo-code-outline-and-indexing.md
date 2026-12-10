@@ -1,5 +1,7 @@
 # TODO: code outlines and a local code index
 
+> Historical: written while `gmem` was an MCP server. `find_symbol`, `code_outline`, `code_imports` and `code_diff` are now `gmem code find`, `outline`, `imports` and `diff`; see [docs/cli.md](../cli.md).
+
 ## Goal
 
 Let an agent find definitions and navigate source without confusing generated code

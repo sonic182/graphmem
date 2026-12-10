@@ -1,7 +1,7 @@
 # Editor plugins
 
 Plugins add Graphmem's memory and code-navigation skills, and session guidance. Agents run the
-`gmem` CLI from the shell.
+`gmem` CLI from the shell; the guidance text lives once in `plugin/guidance.js`. The commands in it assume a POSIX shell (Git Bash on Windows).
 
 Claude Code and Codex need [`gmem` installed](../README.md#install) and
 Node.js on `PATH`. Pi and OpenCode can also use a package-local binary.
@@ -19,7 +19,10 @@ claude plugin install graphmem@graphmem
 Alternatively, inside Claude Code, open `/plugins`, go to the marketplace menu,
 and add `sonic182/graphmem`. Then select `graphmem` in the plugin list and install it.
 
-Check that `gmem version` runs in your shell.
+Check that `gmem version` runs in your shell. The session hook injects guidance
+only when it does, and the `GRAPHMEM: memory guidance active` line confirms it.
+Without a working `gmem`, session start shows one `gmem not found` line and
+injects nothing; subagents get nothing either.
 
 To keep Graphmem as your only memory store, add this to your shell profile:
 
@@ -51,7 +54,8 @@ codex plugin add graphmem@graphmem
 ```
 
 Review and trust the Graphmem hooks in `/hooks`, then start a new thread.
-Check that `gmem version` runs in your shell.
+Check that `gmem version` runs in your shell; the hooks inject guidance only
+when it does.
 
 <details>
 <summary>Install from a local checkout</summary>
@@ -112,8 +116,9 @@ To retry setup or choose an executable:
 /graphmem-setup /absolute/path/to/gmem
 ```
 
-Guidance is added once setup finds a working binary. Agents run it as `gmem`,
-so keep it on `PATH`.
+Guidance is added once setup finds a working binary. If the binary is not on
+`PATH` (a downloaded or `/graphmem-setup <path>` executable), the guidance tells
+agents to run it by its absolute path.
 
 After updates, restart Pi or run `/reload`. Approve the new version's binary
 download or keep using your native executable. Uninstall with

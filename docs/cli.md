@@ -400,7 +400,7 @@ remain; `diff` takes `--limit <n>` changed files. With `--format json`,
   the process; also `GRAPHMEM_CODE_INDEX_THREADS`). Symlinks, binary files, `*.min.js`, files over 1 MiB, and anything
   past the first `[code] max_files` source files (default 20,000; also
   `GRAPHMEM_CODE_MAX_FILES`) are not indexed. Progress goes to stderr.
-- `gmem code outline <FILE>` prints `path`, language, and coverage, then one
+- `gmem code outline <FILE> [--depth N]` prints `path`, language, and coverage, then one
   line per symbol as `start-end<TAB>kind name`, indented by nesting, followed
   by a tab and the symbol's first source line when that shows parameters,
   types, or values the name does not. The file is re-indexed first if it
@@ -416,6 +416,14 @@ remain; `diff` takes `--limit <n>` changed files. With `--format json`,
   PHP `use`, `require`, and `include` (with `_once`); Bash `source` and `.`.
   Use text search for loading through other APIs. Imports nested in functions
   or modules are listed without their scope.
+- `gmem code diff <BASE> [HEAD]` (HEAD defaults to `HEAD`) compares the merge
+  base of `BASE` and `HEAD` with `HEAD`, as a pull request does, without the
+  index: it prints one `path<TAB>status` line per changed file, then
+  `  <+|-|~> start-end<TAB>kind name` for each symbol added, removed, or
+  modified. It is structural: a renamed symbol is one removal plus one
+  addition, and an edit inside a nested symbol is reported on that symbol
+  only. Files that are skipped, or whose coverage is `partial`, need `git diff`.
+  `--limit <n>` caps the changed files.
 - `gmem code find <QUERY> [--kind KIND] [--limit N]` refreshes the index, then
   prints `path:start-end<TAB>kind name` for each match, followed by
   tab-separated `in <parent>` when it is nested, `stale` or `missing` when the
