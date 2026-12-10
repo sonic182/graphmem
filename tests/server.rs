@@ -349,7 +349,20 @@ fn stop_succeeds_while_a_request_is_in_flight() {
             .embed(TextKind::Query, &["x"])
     });
     // The model download connects to the hub and then waits for it forever.
-    let (_held, _) = hub.accept().unwrap();
+    hub.set_nonblocking(true).unwrap();
+    let held = Instant::now();
+    let _held = loop {
+        match hub.accept() {
+            Ok((stream, _)) => break stream,
+            Err(_) => {
+                assert!(
+                    held.elapsed() < Duration::from_secs(30),
+                    "the server never asked the hub for the model"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
 
     let stopped = home.gmem(&["server", "stop"]);
     assert_eq!(code(&stopped), 0, "{stopped:?}");

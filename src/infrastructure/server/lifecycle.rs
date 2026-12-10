@@ -213,10 +213,37 @@ fn detach(command: &mut Command) {
     std::os::unix::process::CommandExt::process_group(command, 0);
 }
 
+/// The child must not inherit this process's own stdin, stdout and stderr:
+/// Windows hands a child every inheritable handle, and a pipe a caller captured
+/// our output with would then stay open until the server exits. The child's
+/// own stdio is passed explicitly and stays inheritable.
+#[cfg(windows)]
+fn stop_inheriting_stdio() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(id: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const STD_HANDLES: [i32; 3] = [-10, -11, -12];
+    for id in STD_HANDLES {
+        // SAFETY: both calls take plain values; an invalid handle only fails.
+        unsafe {
+            let handle = GetStdHandle(id as u32);
+            if !handle.is_null() && handle as isize != -1 {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
 /// No console of its own (so no window, and closing the parent's console does
 /// not end it) and no Ctrl-C from the parent's.
 #[cfg(windows)]
 fn detach(command: &mut Command) {
+    stop_inheriting_stdio();
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     std::os::windows::process::CommandExt::creation_flags(
