@@ -9,23 +9,19 @@ use std::{
 
 use thiserror::Error;
 
-#[cfg(unix)]
 mod daemon;
-#[cfg(unix)]
+mod info;
 mod lifecycle;
-#[cfg(unix)]
 mod process;
 pub mod protocol;
-#[cfg(unix)]
 mod remote;
-#[cfg(unix)]
 mod transport;
 
-#[cfg(unix)]
+pub use info::ServerInfo;
 pub use lifecycle::{StartOutcome, StopOutcome, run, start, status, stop};
 pub use protocol::{Client, Embedded, Hello, PROTOCOL_VERSION, TextKind};
-#[cfg(unix)]
 pub use remote::RemoteEmbedder;
+pub use transport::{Kind, Stream};
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -33,7 +29,7 @@ pub enum ServerError {
     Io(#[from] io::Error),
     #[error("server protocol error: {0}")]
     Protocol(String),
-    #[error("frame of {0} bytes exceeds the 8 MiB limit")]
+    #[error("frame of {0} bytes exceeds the size limit")]
     FrameTooLarge(usize),
     #[error("the server closed the connection without answering")]
     Closed,
@@ -46,14 +42,14 @@ pub enum ServerError {
 }
 
 impl ServerError {
-    /// Whether the error means that no server is (any longer) behind the socket.
-    #[cfg(unix)]
+    /// Whether the error means that no server is (any longer) behind the endpoint.
     pub(crate) fn server_is_gone(&self) -> bool {
         match self {
             Self::Closed => true,
             Self::Io(error) => matches!(
                 error.kind(),
                 io::ErrorKind::NotFound
+                    | io::ErrorKind::InvalidInput
                     | io::ErrorKind::ConnectionRefused
                     | io::ErrorKind::ConnectionReset
                     | io::ErrorKind::BrokenPipe
@@ -64,7 +60,6 @@ impl ServerError {
     }
 }
 
-#[cfg(unix)]
 impl ServerError {
     /// Whether the connection broke under a request, as opposed to a timeout
     /// or a refusal. Which I/O error a hang-up shows as depends on the platform
@@ -81,11 +76,14 @@ impl ServerError {
         }
     }
 
-    /// Whether the socket is missing or refuses, as opposed to hanging up.
-    pub(crate) fn socket_is_dead(&self) -> bool {
+    /// Whether the endpoint is missing, not a loopback address or refuses, as opposed to
+    /// hanging up.
+    pub(crate) fn endpoint_is_dead(&self) -> bool {
         matches!(self, Self::Io(error) if matches!(
             error.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            io::ErrorKind::NotFound
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::ConnectionRefused
         ))
     }
 }
@@ -94,7 +92,7 @@ impl ServerError {
 #[derive(Debug, Clone)]
 pub struct ServerPaths {
     pub dir: PathBuf,
-    pub pid: PathBuf,
+    pub info: PathBuf,
     pub socket: PathBuf,
     pub lock: PathBuf,
     pub log: PathBuf,
@@ -104,7 +102,7 @@ impl ServerPaths {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             dir: data_dir.to_owned(),
-            pid: data_dir.join("server.pid"),
+            info: data_dir.join("server.json"),
             socket: data_dir.join("server.sock"),
             lock: data_dir.join("server.lock"),
             log: data_dir.join("server.log"),
@@ -127,18 +125,19 @@ impl ServerPaths {
     }
 }
 
-/// Opens a connection to a running server.
-#[cfg(unix)]
+/// Opens a connection to the server that `server.json` names. The token is
+/// not sent until the client says `hello`.
 pub fn connect(
     paths: &ServerPaths,
     timeout: Option<std::time::Duration>,
-) -> Result<Client<transport::Stream>, ServerError> {
-    Ok(Client::new(transport::connect(paths, timeout)?))
+) -> Result<Client<Stream>, ServerError> {
+    let info = ServerInfo::read(paths)?;
+    let stream = transport::connect(&info, timeout)?;
+    Ok(Client::with_token(stream, info.token))
 }
 
 /// Why a running server cannot serve this configuration, or `None` when it can:
 /// the same protocol, gmem version, backend, model and revision.
-#[cfg(unix)]
 pub(crate) fn mismatch(
     hello: &Hello,
     ours: &crate::infrastructure::config::EmbeddingConfig,

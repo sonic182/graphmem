@@ -16,7 +16,7 @@ use crate::infrastructure::{
 use super::{
     Client, Hello, ServerError, ServerPaths, TextKind,
     protocol::{ASSUMED_DIMENSIONS, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS, MAX_FRAME_BYTES},
-    transport::{self, Stream},
+    transport::Stream,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -62,15 +62,15 @@ fn bypassed() -> bool {
 }
 
 impl RemoteEmbedder {
-    /// `None` when the server is bypassed, embeddings are disabled, or no
-    /// socket exists to try.
+    /// `None` when the server is bypassed, embeddings are disabled, or there
+    /// is no `server.json` to try.
     pub fn discover(config: &EmbeddingConfig, data_dir: &Path) -> Option<Self> {
         if bypassed() || !config.enabled {
             return None;
         }
         let paths = ServerPaths::new(&std::path::absolute(data_dir).ok()?);
         paths
-            .socket
+            .info
             .exists()
             .then(|| Self::new(config.clone(), paths))
     }
@@ -168,7 +168,7 @@ impl RemoteEmbedder {
         }
         self.skip_server_until
             .set(Some(Instant::now() + self.backoff));
-        if error.socket_is_dead() {
+        if error.endpoint_is_dead() {
             return;
         }
         let message = format!(
@@ -290,9 +290,8 @@ impl RemoteEmbedder {
     /// A connection to a server that serves exactly this configuration, and
     /// the vector size it reported.
     fn open(&self) -> Result<(Client<Stream>, Option<usize>), ServerError> {
-        let stream = transport::connect(&self.paths, Some(CONNECT_TIMEOUT))?;
-        stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
-        let mut client = Client::new(stream);
+        let mut client = super::connect(&self.paths, Some(CONNECT_TIMEOUT))?;
+        client.stream().set_read_timeout(Some(HELLO_TIMEOUT))?;
         let hello = client.hello().map_err(|error| {
             if error.connection_lost() {
                 ServerError::Failed(
@@ -369,16 +368,16 @@ fn single(mut vectors: Vec<Vec<f32>>) -> Result<Vec<f32>, EmbeddingError> {
 mod tests {
     use std::{
         fs,
-        os::unix::net::UnixListener,
+        net::TcpListener,
         sync::{Arc, Mutex},
         thread,
     };
 
     use super::*;
-    use crate::infrastructure::server::PROTOCOL_VERSION;
     use crate::infrastructure::server::protocol::{
         Embedded, Request, Response, parse_request, read_frame, write_frame,
     };
+    use crate::infrastructure::server::{Kind, PROTOCOL_VERSION, ServerInfo};
 
     const DIMENSIONS: usize = 2;
 
@@ -396,7 +395,16 @@ mod tests {
         model: &str,
         bad_from: usize,
     ) -> Arc<Mutex<Vec<usize>>> {
-        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        ServerInfo::new(
+            0,
+            PROTOCOL_VERSION,
+            Kind::Tcp,
+            listener.local_addr().unwrap().to_string(),
+            Some("fake".to_owned()),
+        )
+        .write(paths)
+        .unwrap();
         let batches = Arc::new(Mutex::new(Vec::new()));
         let seen = batches.clone();
         let model = model.to_owned();
@@ -405,8 +413,18 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 let (model, seen) = (model.clone(), seen.clone());
                 thread::spawn(move || {
+                    let mut authenticated = false;
                     while let Ok(Some(frame)) = read_frame(&mut stream) {
-                        let (response, hang_up) = match parse_request(&frame).unwrap() {
+                        let request = parse_request(&frame).unwrap();
+                        if let Request::Hello { token } = &request {
+                            authenticated = token.as_deref() == Some("fake");
+                        }
+                        if !authenticated {
+                            let message = "authentication required".to_owned();
+                            let _ = write_frame(&mut stream, &Response::Error { message });
+                            return;
+                        }
+                        let (response, hang_up) = match request {
                             Request::Embed { texts, .. } => {
                                 let index = {
                                     let mut seen = seen.lock().unwrap();
@@ -493,7 +511,7 @@ mod tests {
         remote.embed_query("x").unwrap();
         remote.take_warnings();
 
-        fs::remove_file(&paths.socket).unwrap();
+        fs::remove_file(&paths.info).unwrap();
         let error = remote.embed_query("x").unwrap_err();
         assert!(matches!(error, EmbeddingError::Cache(_)), "{error}");
         assert!(

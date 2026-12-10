@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-#[cfg(unix)]
 use crate::infrastructure::server::RemoteEmbedder;
 use crate::infrastructure::{
     config::EmbeddingConfig,
@@ -12,17 +11,14 @@ use crate::infrastructure::{
 
 pub enum Embeddings {
     Local(Box<Embedder>),
-    #[cfg(unix)]
     Remote(Box<RemoteEmbedder>),
 }
 
 impl Embeddings {
-    /// With no server socket in the data directory (or `GRAPHMEM_SERVER=off`)
+    /// With no `server.json` in the data directory (or `GRAPHMEM_SERVER=off`)
     /// this loads the model now, exactly as before; otherwise the server is
     /// tried on first use and the model loads only if it cannot serve.
-    #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn load(config: &EmbeddingConfig, database_path: &Path) -> Result<Self, EmbeddingError> {
-        #[cfg(unix)]
         if let Some(remote) = database_path
             .parent()
             .and_then(|data_dir| RemoteEmbedder::discover(config, data_dir))
@@ -35,7 +31,6 @@ impl Embeddings {
     pub fn batch_size(&self) -> usize {
         match self {
             Self::Local(embedder) => embedder.batch_size(),
-            #[cfg(unix)]
             Self::Remote(remote) => remote.batch_size(),
         }
     }
@@ -45,7 +40,6 @@ impl Embeddings {
     pub fn take_warnings(&self) -> Vec<String> {
         match self {
             Self::Local(embedder) => embedder.take_truncation_warning().into_iter().collect(),
-            #[cfg(unix)]
             Self::Remote(remote) => remote.take_warnings(),
         }
     }
@@ -53,7 +47,6 @@ impl Embeddings {
     fn model(&self) -> &dyn EmbeddingModel {
         match self {
             Self::Local(embedder) => embedder.as_ref(),
-            #[cfg(unix)]
             Self::Remote(remote) => remote.as_ref(),
         }
     }

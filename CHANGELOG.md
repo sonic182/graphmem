@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `gmem server` and the embedding server client now work on Windows: the server
+  listens on TCP at 127.0.0.1 (ephemeral port) and requires a random token in
+  the first `hello` of each connection. Linux and macOS keep the Unix domain
+  socket.
+
+### Changed
+
+- A running embedding server is described by `$GRAPHMEM_HOME/server.json`
+  (pid, protocol, version, transport, endpoint, token for TCP, start time)
+  instead of `server.pid`; see [docs/cli.md](docs/cli.md#gmem-server).
+
 ## [0.19.0-beta.1] - 2026-12-10
 
 This is a prerelease: it is published as a GitHub prerelease and is not the

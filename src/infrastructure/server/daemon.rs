@@ -1,5 +1,6 @@
 //! The serving loop: accepts connections, answers requests, and exits on
-//! `shutdown`, SIGTERM/SIGINT, or after a period without requests.
+//! `shutdown`, SIGTERM/SIGINT (Ctrl-C or console close on Windows), or after a
+//! period without requests.
 
 use std::{
     io::{self, Read},
@@ -11,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ring::hmac;
+
 use crate::infrastructure::{
     config::EmbeddingConfig,
     embedding::{Embedder, cached_token_limit},
@@ -19,9 +22,9 @@ use crate::infrastructure::{
 use super::{
     ServerError,
     protocol::{
-        ASSUMED_DIMENSIONS, Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS,
-        MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, TextKind, parse_request, read_frame,
-        write_frame,
+        ASSUMED_DIMENSIONS, AUTH_REQUIRED, Embedded, Hello, INVALID_TOKEN, JSON_BYTES_PER_VALUE,
+        MAX_EMBED_TEXTS, MAX_FRAME_BYTES, MAX_PREAUTH_FRAME_BYTES, PROTOCOL_VERSION, Request,
+        Response, TextKind, parse_request, read_frame_up_to, write_frame,
     },
     transport::{Listener, Stream},
 };
@@ -32,6 +35,9 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 const IDLE_CONNECTION: Duration = Duration::from_secs(5);
 /// Once a frame has started, all of it must arrive within this long.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+/// Before its token is accepted a connection gets this long for everything, so
+/// strangers on the loopback port cannot hold connection slots.
+const PREAUTH_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections that may use every op.
@@ -52,6 +58,7 @@ fn idle_timeout() -> Duration {
         .map_or(DEFAULT_IDLE, Duration::from_secs)
 }
 
+#[cfg(unix)]
 pub fn install_signal_handlers() {
     unsafe extern "C" {
         fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
@@ -68,8 +75,30 @@ pub fn install_signal_handlers() {
     }
 }
 
+#[cfg(windows)]
+pub fn install_signal_handlers() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn request_stop(_: u32) -> i32 {
+        STOP.store(true, Ordering::Relaxed);
+        1
+    }
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        SetConsoleCtrlHandler(Some(request_stop), 1);
+    }
+}
+
 struct State {
     config: EmbeddingConfig,
+    /// What a connection must present in `hello` before anything else; `None`
+    /// when the transport is protected by file permissions.
+    token: Option<String>,
     idle: Duration,
     embedder: Mutex<Option<Embedder>>,
     dimensions: AtomicUsize,
@@ -107,7 +136,7 @@ impl State {
 
     fn dispatch(&self, request: Request) -> Response {
         match request {
-            Request::Hello => Response::Hello(self.hello()),
+            Request::Hello { .. } => Response::Hello(self.hello()),
             Request::Ping => Response::Pong,
             Request::Shutdown => Response::ShuttingDown,
             Request::Embed { kind, texts } => self
@@ -209,9 +238,14 @@ impl LogLimiter {
 }
 
 /// Serves until a stop is requested or the server has been idle too long.
-pub fn serve(listener: Listener, config: EmbeddingConfig) -> Result<(), ServerError> {
+pub fn serve(
+    listener: Listener,
+    config: EmbeddingConfig,
+    token: Option<String>,
+) -> Result<(), ServerError> {
     let state = Arc::new(State {
         config,
+        token,
         idle: idle_timeout(),
         embedder: Mutex::new(None),
         dimensions: AtomicUsize::new(0),
@@ -282,6 +316,7 @@ fn busy() -> Response {
 struct Deadline<'a> {
     stream: &'a mut Stream,
     deadline: Instant,
+    frame_timeout: Duration,
     started: bool,
 }
 
@@ -295,18 +330,27 @@ impl Read for Deadline<'_> {
         let count = self.stream.read(buffer)?;
         if count > 0 && !self.started {
             self.started = true;
-            self.deadline = Instant::now() + FRAME_TIMEOUT;
+            self.deadline = Instant::now() + self.frame_timeout;
         }
         Ok(count)
     }
 }
 
-fn read_request(stream: &mut Stream) -> Result<Option<Vec<u8>>, ServerError> {
-    read_frame(&mut Deadline {
-        stream,
-        deadline: Instant::now() + IDLE_CONNECTION,
-        started: false,
-    })
+fn read_request(stream: &mut Stream, authenticated: bool) -> Result<Option<Vec<u8>>, ServerError> {
+    let (idle, frame, max_bytes) = if authenticated {
+        (IDLE_CONNECTION, FRAME_TIMEOUT, MAX_FRAME_BYTES)
+    } else {
+        (PREAUTH_TIMEOUT, PREAUTH_TIMEOUT, MAX_PREAUTH_FRAME_BYTES)
+    };
+    read_frame_up_to(
+        &mut Deadline {
+            stream,
+            deadline: Instant::now() + idle,
+            frame_timeout: frame,
+            started: false,
+        },
+        max_bytes,
+    )
 }
 
 fn error_frame(message: impl Into<String>) -> Response {
@@ -315,12 +359,38 @@ fn error_frame(message: impl Into<String>) -> Response {
     }
 }
 
+/// A connection to a server with a token must open with a `hello` that
+/// carries it; the comparison does not depend on how much of it matches.
+fn authenticate(state: &State, request: &Request) -> Result<(), &'static str> {
+    let Some(expected) = &state.token else {
+        return Ok(());
+    };
+    let Request::Hello { token } = request else {
+        return Err(AUTH_REQUIRED);
+    };
+    let given = token.as_deref().unwrap_or_default();
+    match tokens_match(expected, given) {
+        true => Ok(()),
+        false if token.is_none() => Err(AUTH_REQUIRED),
+        false => Err(INVALID_TOKEN),
+    }
+}
+
+/// `ring` verifies HMAC tags in constant time, which also hides how much of the
+/// token matched: the tags are as long as each other whatever the tokens are.
+fn tokens_match(expected: &str, given: &str) -> bool {
+    const DATA: &[u8] = b"graphmem server token";
+    let key = |token: &str| hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+    hmac::verify(&key(expected), DATA, hmac::sign(&key(given), DATA).as_ref()).is_ok()
+}
+
 fn connection(state: &State, mut stream: Stream, reserved: bool, _slot: ConnectionSlot) {
     if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
         return;
     }
+    let mut authenticated = state.token.is_none();
     loop {
-        let request = match read_request(&mut stream) {
+        let request = match read_request(&mut stream, authenticated) {
             Ok(Some(frame)) => parse_request(&frame),
             Ok(None) | Err(ServerError::Io(_)) => return,
             Err(error) => Err(error),
@@ -332,6 +402,13 @@ fn connection(state: &State, mut stream: Stream, reserved: bool, _slot: Connecti
                 return;
             }
         };
+        if !authenticated {
+            if let Err(message) = authenticate(state, &request) {
+                let _ = write_frame(&mut stream, &error_frame(message));
+                return;
+            }
+            authenticated = true;
+        }
         if STOP.load(Ordering::Relaxed) {
             let _ = write_frame(&mut stream, &error_frame("server is shutting down"));
             return;

@@ -28,6 +28,7 @@ jobs:
       matrix:
         os: [windows-2025, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4

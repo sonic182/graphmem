@@ -9,6 +9,11 @@ use super::ServerError;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// The most an unauthenticated connection may send: a `hello` with its token.
+pub const MAX_PREAUTH_FRAME_BYTES: usize = 4 * 1024;
+pub const AUTH_REQUIRED: &str =
+    "authentication required: the first request must be hello with the token";
+pub const INVALID_TOKEN: &str = "invalid token";
 /// Most texts one `embed` request may carry; clients split larger batches.
 pub const MAX_EMBED_TEXTS: usize = 256;
 /// Estimate of the most bytes one embedding value takes in a JSON reply,
@@ -25,10 +30,22 @@ pub enum TextKind {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(
+    tag = "op",
+    rename_all = "snake_case",
+    bound(deserialize = "S: Deserialize<'de>")
+)]
 pub enum Request<S = String> {
-    Hello,
-    Embed { kind: TextKind, texts: Vec<S> },
+    /// A TCP server requires the first request of a connection to be a
+    /// `hello` carrying its token.
+    Hello {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<S>,
+    },
+    Embed {
+        kind: TextKind,
+        texts: Vec<S>,
+    },
     Ping,
     Shutdown,
 }
@@ -111,6 +128,13 @@ pub fn write_frame(writer: &mut impl Write, value: &impl Serialize) -> Result<()
 /// Returns `None` when the peer closed the stream between frames. A declared
 /// length over the limit is rejected before any payload is read.
 pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError> {
+    read_frame_up_to(reader, MAX_FRAME_BYTES)
+}
+
+pub fn read_frame_up_to(
+    reader: &mut impl Read,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ServerError> {
     let mut header = [0u8; 4];
     match reader.read_exact(&mut header) {
         Ok(()) => {}
@@ -118,7 +142,7 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError
         Err(error) => return Err(error.into()),
     }
     let length = u32::from_be_bytes(header) as usize;
-    if length > MAX_FRAME_BYTES {
+    if length > max_bytes {
         return Err(ServerError::FrameTooLarge(length));
     }
     let mut payload = vec![0u8; length];
@@ -129,15 +153,31 @@ pub fn read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, ServerError
 /// A blocking client over one connection; requests are answered in order.
 pub struct Client<S: Read + Write> {
     stream: S,
+    token: Option<String>,
+    said_hello: bool,
 }
 
 impl<S: Read + Write> Client<S> {
     pub fn new(stream: S) -> Self {
-        Self { stream }
+        Self::with_token(stream, None)
+    }
+
+    /// With a `token`, the first request that is not a `hello` is preceded by
+    /// one, which is how a TCP server is told who is asking.
+    pub fn with_token(stream: S, token: Option<String>) -> Self {
+        Self {
+            stream,
+            token,
+            said_hello: false,
+        }
     }
 
     pub fn stream(&self) -> &S {
         &self.stream
+    }
+
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.stream
     }
 
     fn call(&mut self, request: Request<&str>) -> Result<Response, ServerError> {
@@ -158,13 +198,27 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn hello(&mut self) -> Result<Hello, ServerError> {
-        match self.call(Request::Hello)? {
-            Response::Hello(hello) => Ok(hello),
+        let token = self.token.clone();
+        match self.call(Request::Hello {
+            token: token.as_deref(),
+        })? {
+            Response::Hello(hello) => {
+                self.said_hello = true;
+                Ok(hello)
+            }
             other => Err(unexpected("hello", &other)),
         }
     }
 
+    fn greet_if_needed(&mut self) -> Result<(), ServerError> {
+        if self.token.is_some() && !self.said_hello {
+            self.hello()?;
+        }
+        Ok(())
+    }
+
     pub fn ping(&mut self) -> Result<(), ServerError> {
+        self.greet_if_needed()?;
         match self.call(Request::Ping)? {
             Response::Pong => Ok(()),
             other => Err(unexpected("ping", &other)),
@@ -172,6 +226,7 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn embed(&mut self, kind: TextKind, texts: &[&str]) -> Result<Embedded, ServerError> {
+        self.greet_if_needed()?;
         match self.call(Request::Embed {
             kind,
             texts: texts.to_vec(),
@@ -182,6 +237,7 @@ impl<S: Read + Write> Client<S> {
     }
 
     pub fn shutdown(&mut self) -> Result<(), ServerError> {
+        self.greet_if_needed()?;
         match self.call(Request::Shutdown)? {
             Response::ShuttingDown => Ok(()),
             other => Err(unexpected("shutdown", &other)),
