@@ -22,7 +22,7 @@ of the tools, not the effect of taking tools away.
 `gmem-guided` mirrors what the Graphmem plugin actually does at session
 start: it injects the guidance text (`prompts/guidance.txt`, copied verbatim
 from the Pi extension) and exposes `plugin/skills/*` through a `skill` tool so
-the agent can pull `graphmem-code-analysis` or `graphmem-mcp-for-dev` when it
+the agent can pull `graphmem-code-analysis` or `graphmem-for-dev` when it
 wants them. `gmem` with no guidance answers a different question: does the tool
 pay for itself when the agent is never told about it?
 

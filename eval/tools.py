@@ -163,7 +163,7 @@ def make_skill_tool(skills_dir: Path, metrics: RunMetrics):
         """Load the full instructions of a Graphmem skill by name.
 
         Available skills are `graphmem-code-analysis` (which gmem code tool to
-        use for a task and how to read its output) and `graphmem-mcp-for-dev`
+        use for a task and how to read its output) and `graphmem-for-dev`
         (the memory contract).
 
         Args:
