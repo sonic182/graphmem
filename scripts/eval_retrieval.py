@@ -5,7 +5,8 @@
 # ///
 """Compare gmem recall quality with and without embeddings on multi-hop QA.
 
-Drives `gmem mcp` over stdio. Candidate paragraphs are stored as memories:
+Drives `gmem mcp` over stdio, which no longer exists: broken until it is
+ported to the CLI (kanban card 1621). Candidate paragraphs are stored as memories:
 
 Corpus (--corpus):
   shared        every paragraph of every selected question, deduplicated, in

@@ -1,3 +1,5 @@
+> Note: the MCP server was removed on the `experiment/cli-only-slim` line; the MCP items below are historical.
+
 # Graphmem — Code Index Improvements TODO
 
 ## Top 3 priorities
