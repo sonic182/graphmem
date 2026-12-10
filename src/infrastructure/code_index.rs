@@ -123,11 +123,7 @@ impl CodeIndex {
                 let lock = FileLock::exclusive(&lock_path(path), LOCK_NOTICE)?;
                 match Self::connect(path, Some(&lock)) {
                     Err(error) if is_corrupt(&error) => {
-                        for suffix in ["", "-wal", "-shm"] {
-                            let mut file = path.as_os_str().to_owned();
-                            file.push(suffix);
-                            remove_when_closed(Path::new(&file))?;
-                        }
+                        reset_in_place(path)?;
                         Self::connect(path, Some(&lock))
                     }
                     result => result,
@@ -425,19 +421,13 @@ fn is_corrupt(error: &StorageError) -> bool {
     )
 }
 
-/// Deletes `path`, waiting briefly while another process still holds it open,
-/// which Windows refuses to delete.
-fn remove_when_closed(path: &Path) -> std::io::Result<()> {
-    let mut attempts = 0;
-    loop {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) if attempts >= 50 => return Err(error),
-            Err(_) => {
-                attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Ok(()) => return Ok(()),
-        }
-    }
+/// Empties the database file without unlinking it. SQLite finds `-wal` and
+/// `-shm` by name, so a process still holding the old inode would otherwise
+/// share the new database's WAL and delete it when it closes. SQLite discards
+/// a leftover WAL of an empty database on its own.
+fn reset_in_place(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(0)
 }
