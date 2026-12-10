@@ -15,6 +15,8 @@ Prepare a consistent release change. Do not commit, tag, push, publish, or creat
 3. If the user names a version, validate it as SemVer. If they ask for a patch, minor, or major bump, calculate the next version from the current one. Ask only when the requested bump is ambiguous.
 4. Use `date +%F` for the release date.
 
+Prereleases (for example `0.19.0-alpha.1`) use the same files and steps: the tag is the bare version, the changelog section is `## [0.19.0-alpha.1] - <date>`, and its compare link uses the previous tag (a prerelease or stable one). The release workflow publishes any tag containing `-` as a GitHub prerelease, so it never becomes "latest".
+
 Release version declarations:
 
 - `Cargo.toml` — `graphmem` crate

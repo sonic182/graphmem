@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The release workflow accepts SemVer prerelease tags such as `0.19.0-alpha.1`
+  and publishes them as GitHub prereleases.
 - Release builds now use fat LTO, one codegen unit, and stripped symbols, and
   `tokenizers` is unified on 0.22 (the version candle uses) with only the
   `onig` feature, which shrinks the binary and the dependency tree.
