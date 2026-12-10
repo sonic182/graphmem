@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0-beta.2] - 2026-12-10
+
+This is a prerelease. The embedding server now works on Windows (TCP and a
+token) and is described by `server.json`; `gmem remember --jsonl` loads
+memories in bulk; parallel writers no longer fail with `database is locked`.
+
 ### Added
 
 - `gmem server` and the embedding server client now work on Windows: the server
@@ -587,7 +593,8 @@ commands.
 Versions up to 0.1.1 predate this changelog; see the commit history for their
 contents.
 
-[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.1...HEAD
+[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.2...HEAD
+[0.19.0-beta.2]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.1...0.19.0-beta.2
 [0.19.0-beta.1]: https://github.com/sonic182/graphmem/compare/0.18.0...0.19.0-beta.1
 [0.18.0]: https://github.com/sonic182/graphmem/compare/0.17.0...0.18.0
 [0.17.0]: https://github.com/sonic182/graphmem/compare/0.16.0...0.17.0
