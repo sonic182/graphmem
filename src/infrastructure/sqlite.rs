@@ -43,9 +43,11 @@ pub struct Database {
     path: PathBuf,
 }
 
-/// Embeds the documents of a new memory inside its `remember` transaction.
-/// `embed` receives every document at once and must return one vector per
-/// document, in order; an error rolls the whole memory back.
+/// Called inside the `remember` or `update` transaction, so it holds the write
+/// lock while it runs: `MemoryService` therefore embeds beforehand and gives
+/// `embed` a replay of ready vectors, a lookup that does no model or network
+/// work. `embed` receives every document at once and must return one vector
+/// per document, in order; an error rolls the whole write back.
 pub struct VectorSink<'a, E> {
     pub model: &'a str,
     pub revision: &'a str,
@@ -89,8 +91,8 @@ impl Database {
     fn open_path(path: &Path) -> Result<Self> {
         let path = path.to_path_buf();
         let mut connection = Connection::open(&path)?;
-        // `remember` embeds inside its transaction, so a concurrent writer can
-        // briefly find the database locked; wait instead of failing immediately.
+        // Writers hold the lock for the length of a transaction; wait instead
+        // of failing immediately when another process is mid-write.
         connection.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
@@ -176,7 +178,9 @@ impl Database {
     /// Stores a memory with its graph and, when `vectors` is given, the
     /// embeddings of the memory and of any linked entity or edge that has no
     /// vector yet for the sink's model and revision. Everything commits
-    /// together, so a failed embedding stores nothing.
+    /// together, so a failed embedding stores nothing. The sink runs while the
+    /// write lock is held, so a slow `embed` blocks other writers; the
+    /// application layer embeds before the transaction and replays the vectors.
     #[allow(clippy::too_many_arguments)]
     pub fn remember_with_graph_and_vectors<E: From<StorageError>>(
         &mut self,
@@ -360,6 +364,8 @@ impl Database {
     /// is given, its embedding. Everything commits together, so a failed
     /// embedding changes nothing. Without a sink the stale vector is dropped
     /// instead, and recall embeds the new content on its next semantic pass.
+    /// The sink runs inside the transaction, with the write lock held; the
+    /// application layer embeds first and replays the vector here.
     /// A metadata-only change keeps the existing vector and never embeds.
     pub fn update_memory_with_vector<E: From<StorageError>>(
         &mut self,

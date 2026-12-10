@@ -2,6 +2,7 @@
 pub mod code_index;
 pub mod config;
 pub mod embedding;
+pub mod embeddings;
 pub mod file_lock;
 pub mod logging;
 mod migrations;

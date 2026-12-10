@@ -4,7 +4,7 @@ mod health;
 mod requests;
 mod scopes;
 
-use std::{collections::HashMap, path::Path};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
 use thiserror::Error;
 
@@ -27,8 +27,11 @@ use crate::{
         ConfigError, ConfigOverrides, EmbeddingConfig, RetrievalConfig, embedding_config,
         retrieval_config,
     },
-    infrastructure::embedding::{Embedder, EmbeddingError, EmbeddingModel, TokenCounter},
     infrastructure::sqlite::{RecallEvent, VectorSink},
+    infrastructure::{
+        embedding::{EmbeddingError, EmbeddingModel, TokenCounter},
+        embeddings::Embeddings,
+    },
 };
 
 pub type Result<T> = std::result::Result<T, ApplicationError>;
@@ -170,7 +173,7 @@ pub struct MemoryService {
     default_scope: String,
     embedding_config: EmbeddingConfig,
     retrieval_config: RetrievalConfig,
-    embedder: Option<Embedder>,
+    embedder: Option<Embeddings>,
     access_source: AccessSource,
 }
 
@@ -243,6 +246,7 @@ impl MemoryService {
     /// same transaction. The model loads on first use; if it cannot load or
     /// embed, nothing is stored and the error is returned.
     pub fn remember(&mut self, request: RememberRequest) -> Result<MemoryWrite> {
+        self.discard_embedding_warnings();
         let scopes = self.write_scopes(&request.scopes)?;
         let Self {
             database,
@@ -251,28 +255,21 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        let embedder = ensure_embedder(config, embedder, || Embedder::load(config))?;
-        let revision = embedder.map(revision_key).unwrap_or_default();
-        let mut embed = |documents: &[&str]| -> std::result::Result<_, SemanticError> {
-            Ok(embedder.map_or(Ok(Vec::new()), |embedder| {
-                embedder.embed_documents(documents)
-            })?)
-        };
-        let sink = embedder.map(|embedder| VectorSink {
-            model: &embedder.model_name,
-            revision: &revision,
-            embed: &mut embed,
+        let embedder = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })?;
+        let stored = write_with_vectors(embedder, |sink| {
+            database.remember_with_graph_and_vectors(
+                &request.content,
+                &request.memory_type,
+                request.importance,
+                &scopes,
+                &request.entities,
+                &request.relations,
+                sink,
+            )
         });
-        let stored = database.remember_with_graph_and_vectors(
-            &request.content,
-            &request.memory_type,
-            request.importance,
-            &scopes,
-            &request.entities,
-            &request.relations,
-            sink,
-        );
-        let warnings = self.take_embedding_warning().into_iter().collect();
+        let warnings = self.take_embedding_warnings();
         let memory = stored?;
         Ok(MemoryWrite {
             scopes: self.database.list_memory_scopes(memory.id)?,
@@ -456,15 +453,23 @@ impl MemoryService {
     /// since the previous call. Embeddings ignore content past the model's
     /// `max_position_embeddings`, capped at `MAX_EMBEDDING_TOKENS`; callers
     /// surface this so a long memory is not mistaken for fully embedded.
-    pub fn take_embedding_warning(&self) -> Option<String> {
+    pub fn take_embedding_warnings(&self) -> Vec<String> {
         self.embedder
             .as_ref()
-            .and_then(Embedder::take_truncation_warning)
+            .map(Embeddings::take_warnings)
+            .unwrap_or_default()
+    }
+
+    /// Drops notices from earlier operations that never reported them, so
+    /// they cannot show up in an unrelated result.
+    fn discard_embedding_warnings(&self) {
+        drop(self.take_embedding_warnings());
     }
 
     /// Ranks memories for a query. Embedding problems that degrade the result
     /// (a model that cannot load, truncated input) come back as warnings.
     pub fn recall(&mut self, request: &RecallRequest) -> Result<RecallResults> {
+        self.discard_embedding_warnings();
         request.validate()?;
         let scopes = self.read_scopes(&request.scopes)?;
         let memory_type = request.memory_type.as_deref();
@@ -480,7 +485,7 @@ impl MemoryService {
         } else {
             self.lexical_search(&request.query, Some(&scopes), request.limit, memory_type)
         };
-        warnings.extend(self.take_embedding_warning());
+        warnings.extend(self.take_embedding_warnings());
         let results =
             self.record_search_accesses(&request.query, &scopes, request.limit, found?)?;
         Ok(RecallResults { results, warnings })
@@ -552,7 +557,9 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        let embedder = match ensure_embedder(config, embedder, || Embedder::load(config)) {
+        let embedder = match ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        }) {
             Ok(Some(embedder)) => embedder,
             Ok(None) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -582,7 +589,7 @@ impl MemoryService {
             ..
         } = self;
         if embedder.is_none() {
-            *embedder = Some(Embedder::load(embedding_config)?);
+            *embedder = Some(Embeddings::load(embedding_config, database.path())?);
         }
         let embedder = embedder.as_ref().expect("embedder just loaded");
 
@@ -727,8 +734,9 @@ impl MemoryService {
         importance: Option<f64>,
         scopes: Option<&[String]>,
     ) -> Result<MemoryWrite> {
+        self.discard_embedding_warnings();
         let updated = self.apply_update(id, content, memory_type, importance, scopes);
-        let warnings = self.take_embedding_warning().into_iter().collect();
+        let warnings = self.take_embedding_warnings();
         let memory = updated?;
         Ok(MemoryWrite {
             scopes: self.database.list_memory_scopes(id)?,
@@ -778,19 +786,13 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        let embedder = ensure_embedder(config, embedder, || Embedder::load(config))?;
-        let revision = embedder.map(revision_key).unwrap_or_default();
-        let mut embed = |documents: &[&str]| -> std::result::Result<_, SemanticError> {
-            Ok(embedder.map_or(Ok(Vec::new()), |embedder| {
-                embedder.embed_documents(documents)
-            })?)
-        };
-        let sink = embedder.map(|embedder| VectorSink {
-            model: &embedder.model_name,
-            revision: &revision,
-            embed: &mut embed,
-        });
-        if !database.update_memory_with_vector(id, &content, &memory_type, importance, sink)? {
+        let embedder = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })?;
+        let updated = write_with_vectors(embedder, |sink| {
+            database.update_memory_with_vector(id, &content, &memory_type, importance, sink)
+        })?;
+        if !updated {
             return Err(ApplicationError::NotFound("memory"));
         }
         database
@@ -850,7 +852,9 @@ impl MemoryService {
             ..
         } = self;
         let config: &EmbeddingConfig = embedding_config;
-        if let Some(embedder) = ensure_embedder(config, embedder, || Embedder::load(config))? {
+        if let Some(embedder) = ensure_embedder(config, embedder, || {
+            Embeddings::load(config, database.path())
+        })? {
             fill_missing_vectors(
                 database,
                 embedder,
@@ -908,6 +912,69 @@ impl MemoryService {
             None => Ok(self.database.create_entity(&kind, name, &canonical_name)?),
         }
     }
+}
+
+/// Runs a write that embeds inside its transaction without holding the
+/// database write lock while the model works: a first pass only records the
+/// documents the write asks for and rolls back, they are embedded, and the
+/// real pass is handed those vectors. A write that asks for none (such as a
+/// metadata-only update) finishes in the first pass.
+///
+/// The price is a second pass over the write: its validation, graph inserts
+/// and lookups, a few milliseconds of SQLite work. The alternative, embedding
+/// inside the transaction, holds the write lock for as long as a server or a
+/// first model load takes, and `VectorSink` cannot be fed beforehand because
+/// which entities and edges still lack vectors is only known inside the
+/// transaction.
+fn write_with_vectors<M: EmbeddingModel, T>(
+    embedder: Option<&M>,
+    mut write: impl FnMut(
+        Option<VectorSink<'_, SemanticError>>,
+    ) -> std::result::Result<T, SemanticError>,
+) -> std::result::Result<T, SemanticError> {
+    let Some(embedder) = embedder else {
+        return write(None);
+    };
+    let revision = revision_key(embedder);
+    let planned: RefCell<Option<Vec<String>>> = RefCell::new(None);
+    let mut plan = |documents: &[&str]| -> std::result::Result<Vec<Vec<f32>>, SemanticError> {
+        *planned.borrow_mut() = Some(documents.iter().map(|text| (*text).to_owned()).collect());
+        Err(EmbeddingError::EmptyEmbedding.into())
+    };
+    let first = write(Some(VectorSink {
+        model: embedder.model_name(),
+        revision: &revision,
+        embed: &mut plan,
+    }));
+    let Some(documents) = planned.take() else {
+        return first;
+    };
+    let texts: Vec<&str> = documents.iter().map(String::as_str).collect();
+    let vectors = embedder.embed_documents(&texts)?;
+    if vectors.len() != documents.len() {
+        return Err(EmbeddingError::VectorCount {
+            expected: documents.len(),
+            actual: vectors.len(),
+        }
+        .into());
+    }
+    let known: HashMap<String, Vec<f32>> = documents.into_iter().zip(vectors).collect();
+    // A document the first pass did not ask for means the store changed in
+    // between; embedding it here is slow but correct.
+    let mut replay = |wanted: &[&str]| -> std::result::Result<Vec<Vec<f32>>, SemanticError> {
+        wanted
+            .iter()
+            .map(|text| match known.get(*text) {
+                Some(vector) => Ok(vector.clone()),
+                None => Ok(embedder.embed_document(text)?),
+            })
+            .collect()
+    };
+    write(Some(VectorSink {
+        model: embedder.model_name(),
+        revision: &revision,
+        embed: &mut replay,
+    }))
 }
 
 #[derive(Debug, Error)]
@@ -1272,7 +1339,7 @@ mod tests {
 
     use super::{
         MemoryService, RecallRequest, SemanticError, ensure_embedder, fill_missing_vectors,
-        revision_key, semantic_results,
+        revision_key, semantic_results, write_with_vectors,
     };
 
     /// Counts `embed_documents` calls; vectors come from `FakeEmbedder`.
@@ -1305,6 +1372,197 @@ mod tests {
                 .map(|document| FakeEmbedder.embed_document(document))
                 .collect()
         }
+    }
+
+    /// Records every `embed_documents` batch and every single-document call.
+    #[derive(Default)]
+    struct RecordingEmbedder {
+        batches: std::cell::RefCell<Vec<Vec<String>>>,
+        singles: std::cell::RefCell<Vec<String>>,
+        fail: Cell<bool>,
+    }
+
+    impl RecordingEmbedder {
+        fn vector(text: &str) -> Vec<f32> {
+            vec![text.len() as f32, 1.0]
+        }
+    }
+
+    impl EmbeddingModel for RecordingEmbedder {
+        fn model_name(&self) -> &str {
+            "test-model"
+        }
+
+        fn revision(&self) -> &str {
+            "test-revision"
+        }
+
+        fn embed_query(&self, query: &str) -> Result<Vec<f32>, EmbeddingError> {
+            Ok(Self::vector(query))
+        }
+
+        fn embed_document(&self, document: &str) -> Result<Vec<f32>, EmbeddingError> {
+            self.singles.borrow_mut().push(document.to_owned());
+            Ok(Self::vector(document))
+        }
+
+        fn embed_documents(&self, documents: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+            if self.fail.get() {
+                return Err(EmbeddingError::EmptyEmbedding);
+            }
+            self.batches
+                .borrow_mut()
+                .push(documents.iter().map(|text| (*text).to_owned()).collect());
+            Ok(documents.iter().map(|text| Self::vector(text)).collect())
+        }
+    }
+
+    fn remember_through_plan(
+        database: &mut Database,
+        embedder: &RecordingEmbedder,
+        content: impl Fn(usize) -> &'static str,
+    ) -> Result<crate::Memory, SemanticError> {
+        let mut pass = 0;
+        write_with_vectors(Some(embedder), |sink| {
+            pass += 1;
+            database.remember_with_graph_and_vectors(
+                content(pass),
+                "fact",
+                0.0,
+                &["global".to_owned()],
+                &[],
+                &[api_depends_on_retry()],
+                sink,
+            )
+        })
+    }
+
+    #[test]
+    fn a_write_embeds_once_before_its_transaction_and_stores_every_vector() {
+        let root = temp_root("plan-success");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let revision = revision_key(&embedder);
+
+        let memory = remember_through_plan(&mut database, &embedder, |_| "plan me").unwrap();
+
+        let batches = embedder.batches.borrow();
+        assert_eq!(batches.len(), 1, "one embed call for the whole write");
+        assert_eq!(batches[0].len(), 4, "memory, two entities and an edge");
+        assert!(embedder.singles.borrow().is_empty());
+        assert!(
+            database
+                .memory_embedding(memory.id, "test-model", &revision)
+                .unwrap()
+                .is_some()
+        );
+        for entity in database.list_entities().unwrap() {
+            assert!(
+                database
+                    .entity_embedding(entity.id, "test-model", &revision)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let edge = &database.list_all_edges().unwrap()[0];
+        assert!(
+            database
+                .edge_embedding(edge.id, "test-model", &revision)
+                .unwrap()
+                .is_some()
+        );
+        let stats = database.stats().unwrap();
+        assert_eq!((stats.memories, stats.entities, stats.edges), (1, 2, 1));
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_write_commits_nothing_when_the_embedder_fails() {
+        let root = temp_root("plan-failure");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        embedder.fail.set(true);
+
+        assert!(remember_through_plan(&mut database, &embedder, |_| "never stored").is_err());
+
+        let stats = database.stats().unwrap();
+        assert_eq!((stats.memories, stats.entities, stats.edges), (0, 0, 0));
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_document_the_plan_missed_is_embedded_live_and_stored() {
+        let root = temp_root("plan-missed");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let revision = revision_key(&embedder);
+
+        // The second pass asks for other content, as if the store had changed.
+        let memory = remember_through_plan(&mut database, &embedder, |pass| {
+            if pass == 1 {
+                "planned"
+            } else {
+                "changed meanwhile"
+            }
+        })
+        .unwrap();
+
+        assert_eq!(memory.content, "changed meanwhile");
+        assert_eq!(*embedder.singles.borrow(), ["changed meanwhile"]);
+        assert_eq!(embedder.batches.borrow().len(), 1);
+        assert_eq!(
+            database
+                .memory_embedding(memory.id, "test-model", &revision)
+                .unwrap(),
+            Some(RecordingEmbedder::vector("changed meanwhile"))
+        );
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
+    }
+
+    #[test]
+    fn a_metadata_only_update_finishes_in_the_plan_pass_and_no_embedder_skips_it() {
+        let root = temp_root("plan-metadata");
+        let mut database = Database::open(&root.join("memory.sqlite")).expect("database opens");
+        let embedder = RecordingEmbedder::default();
+        let memory = database
+            .remember_with_graph(
+                "same content",
+                "fact",
+                0.0,
+                &["global".to_owned()],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let mut passes = 0;
+
+        let updated = write_with_vectors(Some(&embedder), |sink| {
+            passes += 1;
+            database.update_memory_with_vector(memory.id, "same content", "decision", 0.5, sink)
+        })
+        .unwrap();
+
+        assert!(updated);
+        assert_eq!(passes, 1, "committed in the first pass");
+        assert!(embedder.batches.borrow().is_empty() && embedder.singles.borrow().is_empty());
+        assert_eq!(
+            database.get_memory(memory.id).unwrap().unwrap().memory_type,
+            "decision"
+        );
+
+        let mut passes = 0;
+        write_with_vectors::<RecordingEmbedder, _>(None, |sink| {
+            passes += 1;
+            assert!(sink.is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(passes, 1);
+        drop(database);
+        fs::remove_dir_all(root).expect("test database is removed");
     }
 
     fn temp_root(label: &str) -> std::path::PathBuf {

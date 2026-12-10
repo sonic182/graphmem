@@ -19,8 +19,9 @@ use crate::infrastructure::{
 use super::{
     ServerError,
     protocol::{
-        Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-        Request, Response, TextKind, parse_request, read_frame, write_frame,
+        ASSUMED_DIMENSIONS, Embedded, Hello, JSON_BYTES_PER_VALUE, MAX_EMBED_TEXTS,
+        MAX_FRAME_BYTES, PROTOCOL_VERSION, Request, Response, TextKind, parse_request, read_frame,
+        write_frame,
     },
     transport::{Listener, Stream},
 };
@@ -38,8 +39,6 @@ const MAX_CONNECTIONS: usize = 16;
 /// Extra connections that may only use hello, ping and shutdown, so a full
 /// server can still be inspected and stopped.
 const CONTROL_RESERVE: usize = 4;
-/// Dimensions assumed for the reply-size estimate until the model has loaded.
-const ASSUMED_DIMENSIONS: usize = 1536;
 const LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -98,6 +97,7 @@ impl State {
             pid: std::process::id(),
             model: self.config.model.clone(),
             revision: self.config.revision.clone(),
+            backend: self.config.backend.clone(),
             dimensions: Some(self.dimensions.load(Ordering::Relaxed)).filter(|&count| count > 0),
             token_limit: cached_token_limit(&self.config),
             uptime_secs: self.started.elapsed().as_secs(),

@@ -17,11 +17,15 @@ mod lifecycle;
 mod process;
 pub mod protocol;
 #[cfg(unix)]
+mod remote;
+#[cfg(unix)]
 mod transport;
 
 #[cfg(unix)]
 pub use lifecycle::{StartOutcome, StopOutcome, run, start, status, stop};
 pub use protocol::{Client, Embedded, Hello, PROTOCOL_VERSION, TextKind};
+#[cfg(unix)]
+pub use remote::RemoteEmbedder;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -62,6 +66,21 @@ impl ServerError {
 
 #[cfg(unix)]
 impl ServerError {
+    /// Whether the connection broke under a request, as opposed to a timeout
+    /// or a refusal. Which I/O error a hang-up shows as depends on the platform
+    /// (on macOS even setting a socket option on a closed connection fails), so
+    /// any I/O failure other than a timeout counts.
+    pub(crate) fn connection_lost(&self) -> bool {
+        match self {
+            Self::Closed => true,
+            Self::Io(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            _ => false,
+        }
+    }
+
     /// Whether the socket is missing or refuses, as opposed to hanging up.
     pub(crate) fn socket_is_dead(&self) -> bool {
         matches!(self, Self::Io(error) if matches!(
@@ -115,4 +134,41 @@ pub fn connect(
     timeout: Option<std::time::Duration>,
 ) -> Result<Client<transport::Stream>, ServerError> {
     Ok(Client::new(transport::connect(paths, timeout)?))
+}
+
+/// Why a running server cannot serve this configuration, or `None` when it can:
+/// the same protocol, gmem version, backend, model and revision.
+#[cfg(unix)]
+pub(crate) fn mismatch(
+    hello: &Hello,
+    ours: &crate::infrastructure::config::EmbeddingConfig,
+) -> Option<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    Some(if hello.protocol != PROTOCOL_VERSION {
+        format!(
+            "it speaks protocol {} and this gmem speaks {PROTOCOL_VERSION}",
+            hello.protocol
+        )
+    } else if hello.version != version {
+        format!("it is gmem {} and this is {version}", hello.version)
+    } else if hello.backend != ours.backend {
+        if hello.backend.is_empty() {
+            format!(
+                "it reports an unknown backend and this command uses {}",
+                ours.backend
+            )
+        } else {
+            format!(
+                "it uses the {} backend and this command uses {}",
+                hello.backend, ours.backend
+            )
+        }
+    } else if (&hello.model, &hello.revision) != (&ours.model, &ours.revision) {
+        format!(
+            "it serves {}@{} and this command is configured for {}@{}",
+            hello.model, hello.revision, ours.model, ours.revision
+        )
+    } else {
+        return None;
+    })
 }

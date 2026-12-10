@@ -373,18 +373,20 @@ check yet. `gmem stats` prints the store counts.
 ## `gmem server`
 
 An optional resident process that computes embeddings, so a command does not
-reload the model each time. **The CLI does not use it yet**: a later change
-adds the client that sends embedding work to it. The server holds no data; the
+reload the model each time. Commands that embed (`remember`, `search`,
+`update`, `relate`, `reembed`) use a running server automatically and load the
+model themselves otherwise (see [Using the server](#using-the-server)). The
+server holds no data; the
 database, scopes, locks and the code index stay in the calling process. Output
 is plain text (`--format` is ignored). Linux and macOS only: on Windows the
 commands exit with code 2 and "not supported on Windows yet".
 
 | Command | Effect |
 | --- | --- |
-| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running with the configured model: prints `already running: ...` and exits 0. Running with a different model or revision: exits 1, asking for `restart`. Only the model and revision are compared; any other changed setting (backend, batch size, cache directory) needs `restart`. Exits 2 when embeddings are disabled. |
+| `gmem server start` | Starts the server detached and waits (up to 10 s) until it answers. Already running and usable by this configuration: prints `already running: ...` and exits 0. Running with a different model, revision, backend or gmem version, which commands would refuse to use: exits 1, asking for `restart`. Other changed settings (batch size, cache directory) are not compared and need `restart`. Exits 2 when embeddings are disabled. |
 | `gmem server stop` | Asks the server to shut down and waits for it to remove its files; sends SIGTERM if it does not. Exits 0 when nothing runs. |
 | `gmem server restart` | `stop`, then `start`. This is how a changed model or `config.toml` takes effect. |
-| `gmem server status` | Prints pid, socket, model, dimensions, uptime and idle seconds; exit 3 if no server runs. |
+| `gmem server status` | Prints pid, socket, model, backend, dimensions, uptime and idle seconds; exit 3 if no server runs. |
 | `gmem server run` | Runs in the foreground (systemd, launchd, debugging); stops on SIGTERM or Ctrl-C. Fails if a server already runs. |
 
 Files in `$GRAPHMEM_HOME` (default `~/.graphmem`): `server.pid`, `server.sock`
@@ -407,13 +409,64 @@ After 5 minutes without an `embed` or `ping` the server exits and removes its
 files. `GRAPHMEM_SERVER_IDLE_SECS` overrides that for tests; it is not a
 supported setting.
 
+### Using the server
+
+A command uses the server only when `server.sock` exists in `$GRAPHMEM_HOME`,
+embeddings are enabled, and the server's `hello` matches this binary: the same
+protocol, gmem version, backend (`cpu`, `cuda` or `auto`), model and revision.
+Otherwise it loads the model in-process. Vectors travel as JSON that round-trips
+`f32` exactly and the server runs the same embedder, so with matching settings
+the results are the same either way; settings that are not compared still
+belong to whoever computes the vectors, and with a server the server's batch
+size applies (`--embedding-batch-size` and `GRAPHMEM_EMBEDDING_BATCH_SIZE` are
+ignored by the client). No socket, or a stale one, means the in-process path
+without any message.
+
+`remember` and `update` embed before they open their database transaction, so
+a slow or stalled server never holds the database write lock.
+
+- **Mismatch** (another backend, model, revision or gmem version): the command
+  embeds in-process and prints one warning naming both sides and suggesting
+  `gmem server restart`.
+- **Lost server** (it hung up, exited or timed out after being used): the
+  request is retried once on a new connection, which is checked again with
+  `hello`. A server that is gone (no socket, or refusing) is silent; any other
+  failure prints one warning.
+- **Server-side embed error** (model not cached, server busy, embeddings
+  disabled in its configuration): one warning; the in-process model then fails
+  or succeeds exactly as it would without a server.
+- A request too large for one frame is embedded in-process for that call only.
+
+After any of these a long-lived process (the TUI, `gmem mcp`) embeds in-process
+for 30 seconds and then looks for the server again, so a server that idle-exited
+or was restarted is picked up without restarting the process. An identical
+warning is printed once until the server works again.
+
+Warnings appear on stderr (and in the `warnings` array of `--format json`
+results) for the commands that report warnings: `remember`, `update` and
+`search`. The server's truncation warnings are reported the same way as the
+in-process ones. A request waits up to 10 minutes for a server that has not yet reported its
+vector size (its model may still be loading); once it has, a request that
+takes longer than 30 seconds plus 2 per text counts as a stalled server and
+falls back. Replies with empty vectors, vectors of different lengths, or of a
+length other than the reported one are not trusted and fall back the same way.
+
+A process picks the server once, when it first needs the model: one that starts
+while no `server.sock` exists embeds in-process for its whole life, even if a
+server starts later (start the server first, or restart the process). The
+back-off above only applies to processes that began with a server.
+
+`GRAPHMEM_SERVER=off` never contacts the server (for tests, evaluation and
+debugging). Any other value, or none, means automatic use. The server is never
+started automatically, and on Windows the model always loads in-process.
+
 Protocol (version 1): each message is a frame of a big-endian `u32` byte
 length and a JSON document, at most 8 MiB in either direction. Requests carry
 `"protocol": 1` and an `"op"`:
 
 | Request | Response |
 | --- | --- |
-| `{"op":"hello"}` | `{"type":"hello","protocol","version","pid","model","revision","dimensions","token_limit","uptime_secs","idle_secs"}` |
+| `{"op":"hello"}` | `{"type":"hello","protocol","version","pid","model","revision","backend","dimensions","token_limit","uptime_secs","idle_secs"}` |
 | `{"op":"embed","kind":"query"\|"document","texts":[...]}` | `{"type":"embedded","vectors":[[...]],"warnings":[...]}` |
 | `{"op":"ping"}` | `{"type":"pong"}` |
 | `{"op":"shutdown"}` | `{"type":"shutting_down"}` |

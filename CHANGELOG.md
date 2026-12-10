@@ -12,7 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gmem server start|stop|restart|status|run`: an optional resident process
   that computes embeddings over a Unix domain socket (Linux and macOS), with a
   length-prefixed JSON protocol, a lazy model load, and an idle exit after 5
-  minutes. The CLI does not use it yet; see [docs/cli.md](docs/cli.md#gmem-server).
+  minutes; see [docs/cli.md](docs/cli.md#gmem-server).
+- Commands that embed use a running `gmem server` when its backend, model,
+  revision and version match, and otherwise (or if the server fails) load the
+  model in-process; mismatches and failures print one warning, and a
+  long-lived process that began with a server looks for it again after 30
+  seconds (one that began without a socket stays in-process).
+  `remember` and `update` embed before opening their transaction.
+  `GRAPHMEM_SERVER=off` bypasses the server. The server is never
+  started automatically.
 - `--format json` on every `gmem` command that prints results, including
   `gmem code`, so agents can parse the output; warnings stay on stderr.
 - `gmem update`, `gmem relate`, and `gmem stats`; `gmem remember` takes

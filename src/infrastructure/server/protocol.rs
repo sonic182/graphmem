@@ -14,6 +14,8 @@ pub const MAX_EMBED_TEXTS: usize = 256;
 /// Estimate of the most bytes one embedding value takes in a JSON reply,
 /// comma included; only used to refuse requests whose reply cannot fit.
 pub const JSON_BYTES_PER_VALUE: usize = 16;
+/// Dimensions assumed for the reply-size estimate until the model has loaded.
+pub const ASSUMED_DIMENSIONS: usize = 1536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +47,9 @@ pub struct Hello {
     pub pid: u32,
     pub model: String,
     pub revision: String,
+    /// The configured backend (`auto`, `cpu`, `cuda`); empty from older servers.
+    #[serde(default)]
+    pub backend: String,
     /// `None` until the first `embed` has loaded the model.
     pub dimensions: Option<usize>,
     /// From the cached `config.json`; `None` while it is not cached.
@@ -129,6 +134,10 @@ pub struct Client<S: Read + Write> {
 impl<S: Read + Write> Client<S> {
     pub fn new(stream: S) -> Self {
         Self { stream }
+    }
+
+    pub fn stream(&self) -> &S {
+        &self.stream
     }
 
     fn call(&mut self, request: Request<&str>) -> Result<Response, ServerError> {
