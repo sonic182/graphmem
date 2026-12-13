@@ -85,3 +85,35 @@ jobs:
           [[ "$GITHUB_REF_NAME" == *-* ]] && flags=(--prerelease)
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes --draft "${flags[@]}"
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
+
+  publish-npm:
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Validate npm version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "Package version $version does not match tag $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+      - run: npm test
+      - name: Publish to npm
+        run: |
+          tag=latest
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            tag=beta
+          fi
+          npm publish --access public --tag "$tag"
