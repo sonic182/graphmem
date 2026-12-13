@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0-beta.3] - 2026-12-13
+
+### Changed
+
+- Tagged releases now publish to npm using trusted publishing after the GitHub
+  Release is available. Prereleases use `beta` and stable releases use `latest`.
+
 ## [0.19.0-beta.2] - 2026-12-10
 
 This is a prerelease. The embedding server now works on Windows (TCP and a
@@ -593,7 +600,8 @@ commands.
 Versions up to 0.1.1 predate this changelog; see the commit history for their
 contents.
 
-[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.2...HEAD
+[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.3...HEAD
+[0.19.0-beta.3]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.2...0.19.0-beta.3
 [0.19.0-beta.2]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.1...0.19.0-beta.2
 [0.19.0-beta.1]: https://github.com/sonic182/graphmem/compare/0.18.0...0.19.0-beta.1
 [0.18.0]: https://github.com/sonic182/graphmem/compare/0.17.0...0.18.0
