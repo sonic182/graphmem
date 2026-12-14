@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
+First stable release of the 0.19 line. It has no changes since 0.19.0-beta.3;
+it collects the changes of the three prereleases below, and compared with
+0.18.0 these are the main ones:
+
+- `gmem` is CLI-only (the MCP server is removed), and the release binary is
+  smaller.
+- `gmem server` is an optional embedding server that keeps the model loaded
+  between commands, on Unix sockets and, on Windows, on TCP with a token.
+- `gmem remember --jsonl` loads memories in bulk, and parallel writers no
+  longer fail with `database is locked`.
+- `--format json` on every command that prints results, plus `gmem update`,
+  `gmem relate`, and `gmem stats`.
+- Tagged releases publish to npm with trusted publishing: `latest` for stable
+  releases.
+
 ## [0.19.0-beta.3] - 2026-12-13
 
 ### Changed
@@ -600,7 +617,8 @@ commands.
 Versions up to 0.1.1 predate this changelog; see the commit history for their
 contents.
 
-[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.3...HEAD
+[unreleased]: https://github.com/sonic182/graphmem/compare/0.19.0...HEAD
+[0.19.0]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.3...0.19.0
 [0.19.0-beta.3]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.2...0.19.0-beta.3
 [0.19.0-beta.2]: https://github.com/sonic182/graphmem/compare/0.19.0-beta.1...0.19.0-beta.2
 [0.19.0-beta.1]: https://github.com/sonic182/graphmem/compare/0.18.0...0.19.0-beta.1
