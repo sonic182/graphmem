@@ -791,6 +791,9 @@ fn agentica(source: &str, symbols: &mut Vec<CodeSymbol>) -> bool {
             "extern_block" | "extern_module_block" => node
                 .field("library")
                 .map(|library| (library.text().trim_matches('"').to_owned(), "namespace")),
+            // A `host module Name ... end` block holds host-provided functions
+            // and `resource` types, indexed like `extern module`.
+            "host_module_block" => agentica_name(&node, "name", "namespace"),
             // `export List.map` re-exports a name of an imported file; it
             // declares no import, so it is not an `import` symbol. The module
             // stays in the name: `find` then ranks the definition of `map`
@@ -806,18 +809,40 @@ fn agentica(source: &str, symbols: &mut Vec<CodeSymbol>) -> bool {
         };
         if let Some((name, kind)) = symbol {
             let mut symbol = node_symbol(&node, name, kind, Origin::default());
-            // `def f(x: Int = 1) -> Int = x`: the signature stops before the body.
-            if let Some(value) = node
-                .field("value")
-                .filter(|_| node.kind() == "function_definition")
-            {
-                let head = &node.text()[..value.range().start - node.range().start];
-                symbol.signature = signature(head.trim_end().trim_end_matches('=').trim_end());
+            if matches!(
+                node.kind().as_ref(),
+                "function_definition" | "struct_definition"
+            ) {
+                symbol.signature = agentica_definition_signature(&node);
             }
             symbols.push(symbol);
         }
     }
     has_errors(&root)
+}
+
+/// Attributes precede `def` and `struct` inside the AST node so the symbol
+/// range covers them, while the outline signature starts at the keyword.
+fn agentica_definition_signature<D: Doc>(node: &Node<'_, D>) -> String {
+    let keyword = if node.kind() == "struct_definition" {
+        "struct"
+    } else {
+        "def"
+    };
+    let text = node.text();
+    let start = node
+        .children()
+        .find(|child| child.kind() == keyword)
+        .map_or(0, |child| child.range().start - node.range().start);
+    let end = node
+        .field("value")
+        .filter(|_| node.kind() == "function_definition")
+        .map(|value| value.range().start - node.range().start);
+    let slice = match end {
+        Some(end) => text[start..end].trim_end().trim_end_matches('=').trim_end(),
+        None => &text[start..],
+    };
+    signature(slice)
 }
 
 fn agentica_name<D: Doc>(

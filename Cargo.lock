@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "graphmem"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",
@@ -3515,9 +3515,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-agentica"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee59c1265072889038b969fd420a7f69bfcdda11a61dc0811ff47ae02fe2245a"
+checksum = "521bcf7303e79d70fad7c273cc98fc32ac42e3f3461e129df0dc5a58afe4aa3e"
 dependencies = [
  "cc",
  "tree-sitter-language",
