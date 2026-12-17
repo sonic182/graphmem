@@ -72,3 +72,27 @@ def titles(rows: List[String]) -> List[String]
 end
 
 def last_of(rows: List[String]) -> Optional[String] = List.last(rows)
+
+@Derive(key, Orm.row)
+struct User
+  name: String
+end
+
+@Derivation(row)
+def fields[T](value: T) -> Int
+  comptime for field in T.members do
+    comptime if field.type == Int
+      return 1
+    end
+  end
+  return 0
+end
+
+@Derivation(row)
+def row_id[T](value: T) -> Int = 1
+
+host module Clock
+  resource Instant
+  def now() -> Instant
+  compute def elapsed(since: Instant) -> Int
+end

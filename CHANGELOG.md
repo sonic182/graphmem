@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `tree-sitter-agentica` to 0.12.0. Agentica outlines now parse
+  `@...` attributes on structs and functions (keeping the range from the
+  attribute line while starting the signature at `struct` or `def`),
+  `host module` blocks as namespaces, and `comptime for` / `comptime if`
+  blocks, and the code index is rebuilt once.
+
 ## [0.19.0] - 2026-12-14
 
 First stable release of the 0.19 line. It has no changes since 0.19.0-beta.3;

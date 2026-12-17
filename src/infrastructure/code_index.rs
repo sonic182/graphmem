@@ -13,7 +13,7 @@ use crate::domain::{CodeSymbol, Coverage, SourcePoint};
 
 /// Bump when the schema or the extracted symbols change; a mismatch rebuilds
 /// the index from scratch, since it can always be regenerated from source.
-const INDEX_VERSION: i64 = 17;
+const INDEX_VERSION: i64 = 18;
 
 const BUSY_TIMEOUT_MS: u64 = 5000;
 

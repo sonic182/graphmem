@@ -256,6 +256,14 @@ fn outlines_every_supported_language_with_nesting_and_ranges() {
                 "67-72\tfunction titles",
                 // The one-line def after a leading-pipe chain keeps its cut signature.
                 "74-74\tfunction last_of\tdef last_of(rows: List[String]) -> Optional[String]\n",
+                "76-79\tstruct User\n",
+                "78-78\t  field name",
+                "81-89\tfunction fields\tdef fields[T](value: T) -> Int\n",
+                "91-92\tfunction row_id\tdef row_id[T](value: T) -> Int\n",
+                "94-98\tnamespace Clock",
+                "95-95\t  type Instant",
+                "96-96\t  function now",
+                "97-97\t  function elapsed",
             ],
         ),
         (
