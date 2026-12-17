@@ -94,5 +94,5 @@ def row_id[T](value: T) -> Int = 1
 host module Clock
   resource Instant
   def now() -> Instant
-  compute def elapsed(since: Instant) -> Int
+  def elapsed(since: Instant) -> Int
 end
